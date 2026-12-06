@@ -797,9 +797,9 @@ clipy session stop
 Linux screen recordings are silent; narrate with `clipy mark`. Wayland sessions
 only let an app read the real screen through the desktop's own consent dialog, so
 `--source screen` refuses the real screen there and points at `--virtual-display`
-or `--x-display`. On Windows there is no real-screen path for agents yet: use
-`--source chrome-for-clipy` for a browser tab, `--url` for a headless page, or
-`clipy proof` with your own tool's video or screenshots.
+or `--x-display`. On Windows, agents record the real screen through the Clipy
+Windows app, the same way as on a Mac: keep the app running and use
+`--source mac-screen` (`--source screen` does not drive the Windows app).
 
 ## Local mode: no account, nothing uploaded (`--local`)
 

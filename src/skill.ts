@@ -318,9 +318,14 @@ WHAT must be verified, and WHETHER the target depends on an existing login.
      it in front, because anything on top of it is recorded. On Wayland the
      real screen is refused (it needs the desktop's consent dialog); use
      \`--virtual-display\` instead.
-   - **Interactive Windows desktop:** there is no real-screen path for agents
-     yet. Reuse the existing browser/computer-use tool's video or screenshots
-     with \`clipy proof\`, or \`--source chrome-for-clipy\` for a browser tab.
+   - **Interactive Windows desktop:** the Clipy Windows app records the real
+     screen for agents the same way as on a Mac: keep the app running and use
+     \`--source mac-screen\` (the name is historical; it means "through the Clipy
+     desktop app"), with the display or window you picked from
+     \`clipy sources --json\`. \`--source screen\` does not drive the Windows
+     app. If the app is not running and the user does not want to open it,
+     reuse the existing browser/computer-use tool's video or screenshots with
+     \`clipy proof\`, or \`--source chrome-for-clipy\` for a browser tab.
      Never fall back to whole-display capture silently.
    - **SSH server / container / CI:** assume there is no usable desktop session.
      On Linux, \`clipy session run --source screen --virtual-display -- <cmd>\`
