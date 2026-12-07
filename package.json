@@ -1,6 +1,6 @@
 {
   "name": "@clipy/cli",
-  "version": "0.22.0",
+  "version": "0.22.1",
   "description": "Command-line interface for Clipy, the AI-native screen recorder: list, search, and read your screen recordings' transcripts, AI summaries, and key moments from the terminal.",
   "license": "MIT AND Apache-2.0",
   "type": "module",
@@ -42,21 +42,21 @@
   },
   "scripts": {
     "build": "tsc",
-    "prepublishOnly": "pnpm run build",
+    "prepublishOnly": "npm run build",
     "start": "node dist/index.js",
-    "test:auth": "pnpm run build && node scripts/mock-auth-server.test.mjs && node scripts/doctor.test.mjs && node scripts/open-url.test.mjs",
-    "test:proof": "pnpm run build && node scripts/proof-frames.test.mjs && node scripts/proof-evidence.test.mjs",
-    "test:recheck": "pnpm run build && node scripts/recheck.test.mjs",
-    "test:setup": "pnpm run build && node scripts/setup.test.mjs && node scripts/chrome-for-clipy.test.mjs && node scripts/extension-abort.test.mjs && node scripts/capture-title.test.mjs && node scripts/cdp-client.test.mjs",
-    "test:memory": "pnpm run build && node scripts/memory-search.test.mjs",
-    "test:library": "pnpm run build && node scripts/library-commands.test.mjs",
-    "test:chrome-capture": "pnpm run build && node scripts/chrome-capture.test.mjs",
-    "test:session": "pnpm run build && node scripts/auth-guard.test.mjs && node scripts/session-control.test.mjs && node scripts/cdp-diagnostics.test.mjs && node scripts/linux-screen.test.mjs",
-    "test": "pnpm run test:auth && pnpm run test:session && node scripts/setup.test.mjs && node scripts/chrome-for-clipy.test.mjs && node scripts/extension-abort.test.mjs && node scripts/capture-title.test.mjs && node scripts/cdp-client.test.mjs && node scripts/transcript-replace.test.mjs && node scripts/library-commands.test.mjs && node scripts/proof-frames.test.mjs && node scripts/proof-evidence.test.mjs && node scripts/recheck.test.mjs && node scripts/memory-search.test.mjs && node scripts/agent-readiness.test.mjs && node scripts/context-sync.test.mjs && node scripts/context-frames.test.mjs && node scripts/context-youtube-transcript.test.mjs && node scripts/context-youtube-url-lang.test.mjs && node scripts/context-loom-url.test.mjs && node scripts/context-loom-import.test.mjs && node scripts/context-retry.test.mjs && node scripts/context-json-envelope.test.mjs && node scripts/context-read-wait.test.mjs && node scripts/context-ytdlp-update.test.mjs && node scripts/context-youtube-signin.test.mjs && node scripts/local-pipeline.test.mjs && node scripts/local-commands.test.mjs && node scripts/speech-engine.test.mjs && node scripts/local-cli.test.mjs && node scripts/meeting-bot.test.mjs && node scripts/meeting-bot-e2e.test.mjs",
+    "test:auth": "npm run build && node scripts/mock-auth-server.test.mjs && node scripts/doctor.test.mjs && node scripts/open-url.test.mjs",
+    "test:proof": "npm run build && node scripts/proof-frames.test.mjs && node scripts/proof-evidence.test.mjs",
+    "test:recheck": "npm run build && node scripts/recheck.test.mjs",
+    "test:setup": "npm run build && node scripts/setup.test.mjs && node scripts/chrome-for-clipy.test.mjs && node scripts/extension-abort.test.mjs && node scripts/capture-title.test.mjs && node scripts/cdp-client.test.mjs",
+    "test:memory": "npm run build && node scripts/memory-search.test.mjs",
+    "test:library": "npm run build && node scripts/library-commands.test.mjs",
+    "test:chrome-capture": "npm run build && node scripts/chrome-capture.test.mjs",
+    "test:session": "npm run build && node scripts/auth-guard.test.mjs && node scripts/session-control.test.mjs && node scripts/cdp-diagnostics.test.mjs && node scripts/linux-screen.test.mjs",
+    "test": "npm run test:auth && npm run test:session && node scripts/setup.test.mjs && node scripts/chrome-for-clipy.test.mjs && node scripts/extension-abort.test.mjs && node scripts/capture-title.test.mjs && node scripts/cdp-client.test.mjs && node scripts/transcript-replace.test.mjs && node scripts/library-commands.test.mjs && node scripts/proof-frames.test.mjs && node scripts/proof-evidence.test.mjs && node scripts/recheck.test.mjs && node scripts/memory-search.test.mjs && node scripts/agent-readiness.test.mjs && node scripts/context-sync.test.mjs && node scripts/context-frames.test.mjs && node scripts/context-youtube-transcript.test.mjs && node scripts/context-youtube-url-lang.test.mjs && node scripts/context-loom-url.test.mjs && node scripts/context-loom-import.test.mjs && node scripts/context-retry.test.mjs && node scripts/context-json-envelope.test.mjs && node scripts/context-read-wait.test.mjs && node scripts/context-ytdlp-update.test.mjs && node scripts/context-youtube-signin.test.mjs && node scripts/local-pipeline.test.mjs && node scripts/local-commands.test.mjs && node scripts/speech-engine.test.mjs && node scripts/local-cli.test.mjs && node scripts/meeting-bot.test.mjs && node scripts/meeting-bot-e2e.test.mjs",
     "prebuild": "node scripts/sync-context-core.mjs && node scripts/sync-local.mjs",
-    "test:context": "pnpm run build && node scripts/agent-readiness.test.mjs && node scripts/context-sync.test.mjs && node scripts/context-frames.test.mjs && node scripts/context-youtube-transcript.test.mjs && node scripts/context-youtube-url-lang.test.mjs && node scripts/context-loom-url.test.mjs && node scripts/context-loom-import.test.mjs && node scripts/context-retry.test.mjs && node scripts/context-json-envelope.test.mjs && node scripts/context-read-wait.test.mjs && node scripts/context-ytdlp-update.test.mjs && node scripts/context-youtube-signin.test.mjs",
-    "test:local": "pnpm run build && node scripts/local-pipeline.test.mjs && node scripts/local-commands.test.mjs && node scripts/speech-engine.test.mjs && node scripts/local-cli.test.mjs && node scripts/bridge-paths.test.mjs",
-    "test:meet": "pnpm run build && node scripts/meeting-bot.test.mjs && node scripts/meeting-bot-e2e.test.mjs"
+    "test:context": "npm run build && node scripts/agent-readiness.test.mjs && node scripts/context-sync.test.mjs && node scripts/context-frames.test.mjs && node scripts/context-youtube-transcript.test.mjs && node scripts/context-youtube-url-lang.test.mjs && node scripts/context-loom-url.test.mjs && node scripts/context-loom-import.test.mjs && node scripts/context-retry.test.mjs && node scripts/context-json-envelope.test.mjs && node scripts/context-read-wait.test.mjs && node scripts/context-ytdlp-update.test.mjs && node scripts/context-youtube-signin.test.mjs",
+    "test:local": "npm run build && node scripts/local-pipeline.test.mjs && node scripts/local-commands.test.mjs && node scripts/speech-engine.test.mjs && node scripts/local-cli.test.mjs && node scripts/bridge-paths.test.mjs",
+    "test:meet": "npm run build && node scripts/meeting-bot.test.mjs && node scripts/meeting-bot-e2e.test.mjs"
   },
   "dependencies": {
     "seek-bzip": "^2.0.0",
@@ -65,6 +65,5 @@
   "devDependencies": {
     "@types/node": "^22.0.0",
     "typescript": "^5.5.0"
-  },
-  "packageManager": "pnpm@10.34.5"
+  }
 }
