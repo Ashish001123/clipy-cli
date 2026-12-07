@@ -858,7 +858,10 @@ only let an app read the real screen through the desktop's own consent dialog, s
 `--source screen` refuses the real screen there and points at `--virtual-display`
 or `--x-display`. On Windows, agents record the real screen through the Clipy
 Windows app, the same way as on a Mac: keep the app running and use
-`--source mac-screen` (`--source screen` does not drive the Windows app).
+`--source screen` (or `--source mac-screen`; with `--local`, use
+`--source mac-screen`). A `--window` take on Windows is the screen area the
+window covers (`windowCapture: "area"`), so keep that window in front; leaving
+windows on top out of the recording is Mac only.
 
 ## Meetings: send a bot to record a call (Linux)
 

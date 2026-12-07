@@ -326,14 +326,15 @@ WHAT must be verified, and WHETHER the target depends on an existing login.
      real screen is refused (it needs the desktop's consent dialog); use
      \`--virtual-display\` instead.
    - **Interactive Windows desktop:** the Clipy Windows app records the real
-     screen for agents the same way as on a Mac: keep the app running and use
-     \`--source mac-screen\` (the name is historical; it means "through the Clipy
-     desktop app"), with the display or window you picked from
-     \`clipy sources --json\`. \`--source screen\` does not drive the Windows
-     app. If the app is not running and the user does not want to open it,
-     reuse the existing browser/computer-use tool's video or screenshots with
-     \`clipy proof\`, or \`--source chrome-for-clipy\` for a browser tab.
-     Never fall back to whole-display capture silently.
+     screen for agents, as on a Mac: keep the app running, pick the display or
+     window from \`clipy sources --json\`, and use \`--source screen\` (or
+     \`--source mac-screen\`; with \`--local\`, use \`--source mac-screen\`).
+     A window take on Windows is the screen area the window covers (the start
+     JSON reports \`windowCapture: "area"\`), so keep that window in front:
+     anything on top of it is recorded. If the app is not running and the user
+     does not want to open it, reuse the existing browser/computer-use tool's
+     video or screenshots with \`clipy proof\`, or \`--source chrome-for-clipy\`
+     for a browser tab. Never fall back to whole-display capture silently.
    - **SSH server / container / CI:** assume there is no usable desktop session.
      On Linux, \`clipy session run --source screen --virtual-display -- <cmd>\`
      gives the agent a private X display (Xvfb) to run any GUI app on and
