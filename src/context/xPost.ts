@@ -47,15 +47,24 @@ export function isXShortLink(host: string): boolean {
   return bareHost(host) === SHORT_LINK_HOST;
 }
 
+/** `x.com/user/status/1` as people paste it from an address bar: no scheme. */
+const SCHEMELESS_X = /^(?:(?:www|mobile|m)\.)?(?:x\.com|twitter\.com|t\.co)\//i;
+
 function toUrl(raw: string): URL | null {
   // Shell-escaped input (`status\?s\=20`) still has to parse.
-  const unescaped = raw.trim().replace(/\\/g, "");
+  let unescaped = raw.trim().replace(/\\/g, "");
+  if (SCHEMELESS_X.test(unescaped)) unescaped = `https://${unescaped}`;
   try {
     const url = new URL(unescaped);
     return url.protocol === "http:" || url.protocol === "https:" ? url : null;
   } catch {
     return null;
   }
+}
+
+/** The input as an absolute URL string (adds https:// to a pasted scheme-less X link). */
+export function normalizeXInput(raw: string): string {
+  return toUrl(raw)?.toString() ?? raw.trim();
 }
 
 /** True for anything this module should handle, including links it will refuse. */
@@ -129,6 +138,8 @@ export interface XVideo {
 
 export interface XPostCore {
   postId: string;
+  /** Every media item in post order. X numbers /photo/<n> and /video/<n> by this position. */
+  media: Array<"photo" | XVideo>;
   screenName: string;
   authorName: string;
   text: string;
@@ -181,6 +192,7 @@ function postText(t: Record<string, unknown>): string {
 function parseCore(t: Record<string, unknown>, fallbackId: string): XPostCore {
   const user = (t.user && typeof t.user === "object" ? t.user : {}) as Record<string, unknown>;
   const videos: XVideo[] = [];
+  const ordered: Array<"photo" | XVideo> = [];
   let photoCount = 0;
   const media = Array.isArray(t.mediaDetails) ? t.mediaDetails : [];
   for (const item of media) {
@@ -189,20 +201,24 @@ function parseCore(t: Record<string, unknown>, fallbackId: string): XPostCore {
     const type = str(m.type);
     if (type === "photo") {
       photoCount++;
+      ordered.push("photo");
       continue;
     }
     if (type !== "video" && type !== "animated_gif") continue;
     const info = (m.video_info && typeof m.video_info === "object" ? m.video_info : {}) as Record<string, unknown>;
     const variants = parseVariants(info.variants);
     if (variants.length === 0) continue;
-    videos.push({
+    const video: XVideo = {
       kind: type === "animated_gif" ? "gif" : "video",
       durationMs: Number(info.duration_millis) || 0,
       variants,
-    });
+    };
+    videos.push(video);
+    ordered.push(video);
   }
   return {
     postId: str(t.id_str) || fallbackId,
+    media: ordered,
     screenName: str(user.screen_name),
     authorName: str(user.name),
     text: postText(t),
@@ -272,15 +288,25 @@ export function chooseVideo(post: XPost, ref: XStatusRef): XVideoChoice {
       "Pass a link to a post that has a video. The post text alone can be read in a browser.",
     );
   }
-  const wanted = ref.videoIndex ?? 1;
-  if (wanted > source.length) {
+  if (ref.videoIndex === null || fromQuoted) {
+    return { video: source[0], index: 1, of: source.length, fromQuoted };
+  }
+  // X numbers /video/<n> by the item's position among ALL the post's media
+  // (a photo then a video is /video/2), so look there first; a link counted
+  // over videos alone still works when that position is not a video.
+  const n = ref.videoIndex;
+  const atPosition = post.media[n - 1];
+  const video = atPosition && atPosition !== "photo" ? atPosition : source[n - 1];
+  if (!video) {
     throw new ImportError(
       "invalid_url",
-      `the link asks for video ${wanted}, but post ${post.postId} has ${source.length}.`,
-      `Use /video/1${source.length > 1 ? ` to /video/${source.length}` : ""}, or the post link without /video/.`,
+      `the link asks for video ${n}, but post ${post.postId} has ${source.length === 1 ? "one video" : `${source.length} videos`}${
+        post.photoCount ? ` and ${post.photoCount} photo${post.photoCount === 1 ? "" : "s"}` : ""
+      }.`,
+      "Use the post link without /video/ for its first video.",
     );
   }
-  return { video: source[wanted - 1], index: wanted, of: source.length, fromQuoted };
+  return { video, index: source.indexOf(video) + 1, of: source.length, fromQuoted };
 }
 
 function syndicationOrigin(): string {
@@ -374,6 +400,11 @@ export async function downloadXVideo(variant: XVideoVariant, dest: string): Prom
       throw unreachable(`downloading the video failed: ${(e as Error).message}`);
     }
     if (!res.ok || !res.body) throw unreachable(`downloading the video failed: HTTP ${res.status}`);
+    // fetch follows redirects: the host it ended on must pass the same rule.
+    if (res.url && !isAllowedMediaUrl(res.url)) {
+      await res.body.cancel().catch(() => {});
+      throw unreachable("the video download was redirected off X's video host, so it was stopped");
+    }
     const declared = Number(res.headers.get("content-length"));
     if (Number.isFinite(declared) && declared > MAX_X_VIDEO_BYTES) {
       throw new ImportError(

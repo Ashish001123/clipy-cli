@@ -130,6 +130,8 @@ function quoteBlock(raw: string, maxChars = 5_000): string[] {
   return text
     .split(/\r?\n/)
     .map((line) => inline(line).replace(/^#+\s*/, "").replace(/^[-*+]\s+/, ""))
+    // A line of only -, =, * or _ would make the line above it a heading or draw a rule.
+    .map((line) => (/^[-=*_\s]+$/.test(line) ? line.replace(/[-=*_]/g, (ch) => `\\${ch}`) : line))
     .map((line) => (line ? `> ${line}` : ">"));
 }
 

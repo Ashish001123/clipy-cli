@@ -259,7 +259,8 @@ picked, and a frame of each saved. The result is a local folder with
 `recording.arec`, the video, `transcript.json` and `frames/`; the AREC names
 the post's URL and author and quotes its text. `twitter.com`, `mobile.` and
 `t.co` links work, and a link ending in `/video/<n>` picks one of several
-videos. `--sync` is not supported for X yet. Errors: `no_video` (photos or
+videos. `--out` names the take folder itself (empty, or pass `--force`).
+`--sync` is not supported for X yet (`invalid_args`). Errors: `no_video` (photos or
 text only), `source_private` (protected, deleted or age-restricted),
 `x_unreachable`.
 
