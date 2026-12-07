@@ -14,7 +14,7 @@
  */
 
 import { parseArgs } from "node:util";
-import { appendFileSync, closeSync, copyFileSync, cpSync, createWriteStream, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, chmodSync } from "node:fs";
+import { appendFileSync, closeSync, copyFileSync, cpSync, createWriteStream, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync, chmodSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 import { createInterface } from "node:readline";
@@ -84,7 +84,20 @@ import { browserLogin, LOGIN_SCOPES, shouldUseManualLogin, type BrowserLoginResu
 import { openUrl } from "./openUrl.js";
 import { cmdContextImport } from "./context/importCmd.js";
 import { cmdContextRead } from "./context/readCmd.js";
-import { errorEnvelope } from "./context/errors.js";
+import { ImportError, errorEnvelope } from "./context/errors.js";
+import {
+  canonicalXUrl,
+  chooseVideo,
+  describeUnsupportedXUrl,
+  downloadXVideo,
+  fetchXPost,
+  isXShortLink,
+  isXUrl,
+  normalizeXInput,
+  parseXStatus,
+  pickVariant,
+  resolveXShortLink,
+} from "./context/xPost.js";
 import { supportsWebp } from "./context/ffmpeg.js";
 import { renderProofFrames } from "./proofFrames.js";
 import {
@@ -700,14 +713,17 @@ ${c.bold("RECORDINGS")}
   summary <id> [--json]             AI summary: TL;DR, key points, action items
   moments <id> [--json]             Key moments (timestamps + captions + click coords)
   context <id>                      Full agent-context bundle as markdown
-  context import <youtube-url|loom-url|file> [--transcript <f>] [--output <dir>]
+  context import <youtube-url|loom-url|x-post-url|file> [--transcript <f>] [--output <dir>]
                                     Compile ANY video into a local Clipy context
                                     bundle (recording.arec + manifest.json +
                                     transcript.json). YouTube captions and Loom
                                     transcripts are fetched on your machine — no
                                     media leaves it, and Loom needs no yt-dlp at
                                     all. Local files need --transcript
-                                    <.vtt|.srt|.json>
+                                    <.vtt|.srt|.json>. An X post's video is
+                                    read with no account or login, then
+                                    transcribed and framed on this machine,
+                                    like a file with --local.
     --language <code> Caption language preference (default en)
     --title <t>       Override the bundle title
     --tag <t>         Tag for --sync (repeatable)  ·  --folder <name>
@@ -5491,6 +5507,166 @@ async function cmdContextImportLocal(
   );
 }
 
+/**
+ * `clipy context import <x-post-url>`: reads a public X post from X's own
+ * embed endpoint (no account, no login), downloads its video to a temp folder,
+ * and runs the same local take as a file import: transcribed on this machine
+ * unless --transcript is given, key moments picked, a frame of each saved.
+ * The temp copy is deleted once the take's folder has its own.
+ */
+async function cmdContextImportX(
+  target: string,
+  opts: { transcriptPath?: string; out?: string; force?: boolean; title?: string; json: boolean },
+): Promise<void> {
+  const say = (line: string) => {
+    if (!opts.json) process.stderr.write(`${line}\n`);
+  };
+  const fail = (e: unknown): void => {
+    const envelope = errorEnvelope(e);
+    if (opts.json) process.stdout.write(`${JSON.stringify(envelope, null, 2)}\n`);
+    else process.stderr.write(`${c.red("error:")} ${envelope.error as string}\n  to fix: ${envelope.remediation as string}\n`);
+    process.exitCode = 1;
+  };
+
+  let workDir: string | null = null;
+  // The take's folder, once claimed; released again if we stop before the take.
+  let claimed: string | null = null;
+  let takeStarted = false;
+  const onSignal = (signal: NodeJS.Signals) => {
+    // Ctrl-C mid-download: no partial video left in the temp dir, no empty take folder.
+    if (workDir) rmSync(workDir, { recursive: true, force: true });
+    if (claimed) {
+      try {
+        rmdirSync(claimed);
+      } catch {
+        // not empty or already gone: leave it
+      }
+    }
+    process.exit(signal === "SIGINT" ? 130 : 143);
+  };
+  try {
+    let link = normalizeXInput(target);
+    if (isXShortLink(new URL(link).hostname)) {
+      say("Following the t.co link…");
+      link = await resolveXShortLink(link);
+    }
+    const ref = parseXStatus(link);
+    if (!ref) {
+      throw new ImportError(
+        "invalid_url",
+        `could not watch "${target}": ${describeUnsupportedXUrl(link)}.`,
+        `Pass a link to one X post with a video, e.g. clipy context import "https://x.com/<user>/status/<id>".`,
+      );
+    }
+
+    say("Reading the post from X's public embed service…");
+    const post = await fetchXPost(ref.postId);
+    const choice = chooseVideo(post, ref);
+    const owner = choice.fromQuoted && post.quoted ? post.quoted : post;
+    const handle = post.screenName ? `@${post.screenName}` : "";
+    // The title quotes the post the video belongs to, so it names that post's author.
+    const ownerHandle = owner.screenName ? `@${owner.screenName}` : handle;
+    const url = canonicalXUrl(post.postId, post.screenName || undefined);
+    const variant = pickVariant(choice.video.variants);
+    say(
+      `Found ${choice.video.kind === "gif" ? "a GIF" : "a video"}${choice.of > 1 ? ` (${choice.index} of ${choice.of})` : ""}${
+        choice.fromQuoted ? " in the quoted post" : ""
+      }${handle ? ` from ${handle}` : ""}${choice.video.durationMs ? ` (${Math.round(choice.video.durationMs / 1000)}s)` : ""}.`,
+    );
+
+    let transcript: LocalTakeRequest["transcript"] = null;
+    if (opts.transcriptPath) {
+      const { readTranscriptFile } = await import("./local/transcriptFile.js");
+      transcript = await readTranscriptFile(resolve(opts.transcriptPath));
+    }
+
+    // Settle the folder, ffmpeg and the speech engine BEFORE the download, so a
+    // non-empty --out or a declined engine costs nothing. Exits on failure.
+    const prepared = await prepareLocalOrExit({
+      out: opts.out,
+      force: opts.force,
+      inputs: [],
+      speech: !transcript && choice.video.kind !== "gif",
+      json: opts.json,
+    });
+    claimed = prepared.dir;
+
+    workDir = mkdtempSync(join(tmpdir(), "clipy-x-"));
+    const videoPath = join(workDir, `x-${post.postId}.mp4`);
+    say(`Downloading the video${variant.width && variant.height ? ` (${variant.width}x${variant.height})` : ""}; the copy stays on this machine…`);
+    process.once("SIGINT", onSignal);
+    process.once("SIGTERM", onSignal);
+    try {
+      await downloadXVideo(variant, videoPath);
+    } finally {
+      process.off("SIGINT", onSignal);
+      process.off("SIGTERM", onSignal);
+    }
+
+    const warnings: string[] = [];
+    if (choice.of > 1) {
+      warnings.push(
+        `The post has ${choice.of} videos and this recording is video ${choice.index}. For another, pass the post link ending in /video/<n>.`,
+      );
+    }
+    if (choice.video.kind === "gif") warnings.push("The post's media is a GIF: a short silent loop, so there is no speech to transcribe.");
+
+    const firstLine = (owner.text || post.text).split("\n").find((l) => l.trim())?.trim() ?? "";
+    const title =
+      opts.title ??
+      (`${ownerHandle ? `${ownerHandle} on X` : "X post"}${firstLine ? `: ${firstLine.length > 80 ? `${firstLine.slice(0, 79)}…` : firstLine}` : ""}`);
+    const author = (p: { screenName: string; authorName: string }) =>
+      p.screenName ? `@${p.screenName}${p.authorName ? ` (${p.authorName})` : ""}` : p.authorName || undefined;
+
+    takeStarted = true;
+    await finishLocalTake(
+      {
+        videoPath,
+        out: opts.out,
+        force: opts.force,
+        prepared,
+        title,
+        transcript,
+        captureWarnings: warnings,
+        origin: {
+          kind: "post",
+          platform: "X",
+          url,
+          postId: post.postId,
+          ...(author(post) ? { author: author(post) } : {}),
+          ...(post.createdAt ? { postedAt: post.createdAt } : {}),
+          ...(post.text ? { text: post.text } : {}),
+          ...(choice.fromQuoted && post.quoted
+            ? {
+                quoted: {
+                  url: canonicalXUrl(post.quoted.postId, post.quoted.screenName || undefined),
+                  ...(author(post.quoted) ? { author: author(post.quoted) } : {}),
+                  ...(post.quoted.text ? { text: post.quoted.text } : {}),
+                },
+              }
+            : {}),
+          ...(choice.of > 1 ? { videoLabel: `video ${choice.index} of ${choice.of}` } : {}),
+        },
+        json: opts.json,
+      },
+      {
+        source: {
+          kind: "x",
+          url,
+          postId: post.postId,
+          ...(post.screenName ? { author: post.screenName } : {}),
+          video: { index: choice.index, of: choice.of, fromQuoted: choice.fromQuoted, kind: choice.video.kind },
+        },
+      },
+    );
+  } catch (e) {
+    if (claimed && !takeStarted) await releaseLocalOut(claimed);
+    fail(e);
+  } finally {
+    if (workDir) rmSync(workDir, { recursive: true, force: true });
+  }
+}
+
 /** One-shot `clipy record --source screen --for N` on Linux. */
 async function cmdRecordLinux(
   ctx: Ctx,
@@ -9013,7 +9189,7 @@ async function cmdAgents(
 // contract changes.
 // ---------------------------------------------------------------------------
 
-const GUIDE_SCHEMA_VERSION = 23;
+const GUIDE_SCHEMA_VERSION = 24;
 
 /** The stable machine-readable failure taxonomy carried in `--json` error
  *  envelopes. Codes are the contract; messages are not. Published through the
@@ -9027,7 +9203,10 @@ const GUIDE_ERROR_CODES: ReadonlyArray<{
   { code: "invalid_url", meaning: "the URL is not a video Clipy can resolve", retryable: false, remediation: "re-read the URL with the user; retrying the same string cannot help" },
   { code: "no_captions", meaning: "the source publishes no transcript: a YouTube video with captions in no language, or one of the ~16% of Loom videos with no transcript recorded", retryable: false, remediation: "there is nothing to transcribe from, so re-run with --transcript <.vtt|.srt|json>, or proceed without the video" },
   { code: "loom_unreachable", meaning: "loom.com or its transcript CDN could not be reached, or answered with something unusable", retryable: true, remediation: "usually transient, so re-run the SAME command once after a short pause; if it repeats, it is a network/proxy problem, not a bad link" },
-  { code: "source_private", meaning: "the video exists but is private or password-protected, so its transcript cannot be read", retryable: false, remediation: "ask the owner for a public share link, or import an exported copy with --transcript; re-running the same URL cannot help" },
+  { code: "x_unreachable", meaning: "X's public embed service (cdn.syndication.twimg.com) or its video host (video.twimg.com) could not be reached, or answered with something unusable", retryable: true, remediation: "usually transient, so re-run the SAME command once after a short pause; if it repeats, it is a network/proxy problem, not a bad link" },
+  { code: "invalid_args", meaning: "a flag that does not apply to this source was passed (for an X post: --sync, --language, --tag, --folder or --no-frames)", retryable: false, remediation: "re-run the same command without the flag the error names" },
+  { code: "no_video", meaning: "the X post exists but has no video (photos or text only)", retryable: false, remediation: "ask the user for a post that has a video; re-running the same link cannot help" },
+  { code: "source_private", meaning: "the video exists but is private or password-protected (for X: a protected, deleted or age-restricted post), so it cannot be read", retryable: false, remediation: "ask the owner for a public share link, or import an exported copy with --transcript; re-running the same URL cannot help" },
   { code: "ytdlp_missing", meaning: "yt-dlp could not be resolved or auto-installed", retryable: true, remediation: "let Clipy auto-install it into ~/.clipy/bin, or install it yourself (brew install yt-dlp / pipx install yt-dlp), then re-run; `clipy doctor --json` reports the path it tried" },
   { code: "youtube_sign_in_required", meaning: "YouTube asked this machine to sign in before sharing captions (common on cloud servers, VPNs and CI)", retryable: false, remediation: "do NOT loop. Tell the user to run the import on their own computer, or to re-run with CLIPY_YTDLP_COOKIES_FROM_BROWSER=chrome (or firefox, safari, edge, brave) so yt-dlp uses their browser's YouTube session locally" },
   { code: "ytdlp_download_403", meaning: "YouTube refused the media download (frames could not be extracted)", retryable: false, remediation: "the CLI already retried internally — do NOT loop. If the transcript synced, the import is usable: report frames as pending and re-run the same command later" },
@@ -9129,8 +9308,8 @@ function cmdGuide(json: boolean): void {
       cmdDoc("context", "clipy context <id>", "Full agent-context bundle as markdown"),
       cmdDoc(
         "context import",
-        "clipy context import <youtube-url|loom-url|local-file> [--transcript <f>] [--output <dir>] [--language <code>] [--title <t>] [--tag <t>]… [--folder <name>] [--sync] [--json]",
-        "Compile ANY video into a local Clipy context bundle — a directory holding recording.arec (the canonical agent-facing Markdown document), a byte-identical recording.md compatibility copy, manifest.json (provenance, versions, sufficiency report) and transcript.json. YouTube URLs resolve on YOUR machine via a Clipy-managed yt-dlp (auto-installed into ~/.clipy/bin on first use, with a disclosure); creator captions are preferred over auto-captions and NO media is downloaded. Loom share links (loom.com/share/<32-hex-id>) use Loom's own published transcript over plain HTTPS — no yt-dlp is needed and none is installed, so `clipy doctor`'s yt-dlp check does not gate a Loom import; roughly one Loom in six has no transcript recorded and fails with `no_captions` rather than emitting an empty bundle, and Loom's transcript is machine-generated so it is recorded as auto_captions. Local files need --transcript <.vtt|.srt|Clipy transcript JSON> and are probed with ffprobe. A deterministic classifier scores how well the transcript stands alone and lists the timestamps where it is blind — v1 emits the transcript profile only, so those gaps are the honest statement of what the bundle cannot show. Reruns over the same source are idempotent. --sync additionally uploads the DERIVED bundle (never source media) to your private library.",
+        "clipy context import <youtube-url|loom-url|x-post-url|local-file> [--transcript <f>] [--output <dir>] [--language <code>] [--title <t>] [--tag <t>]… [--folder <name>] [--sync] [--json]",
+        "Compile ANY video into a local Clipy context bundle — a directory holding recording.arec (the canonical agent-facing Markdown document), a byte-identical recording.md compatibility copy, manifest.json (provenance, versions, sufficiency report) and transcript.json. YouTube URLs resolve on YOUR machine via a Clipy-managed yt-dlp (auto-installed into ~/.clipy/bin on first use, with a disclosure); creator captions are preferred over auto-captions and NO media is downloaded. Loom share links (loom.com/share/<32-hex-id>) use Loom's own published transcript over plain HTTPS — no yt-dlp is needed and none is installed, so `clipy doctor`'s yt-dlp check does not gate a Loom import; roughly one Loom in six has no transcript recorded and fails with `no_captions` rather than emitting an empty bundle, and Loom's transcript is machine-generated so it is recorded as auto_captions. X posts (x.com or twitter.com /<user>/status/<id>, t.co short links, and /video/<n> for one of several videos) are read from X's public embed service with no account or login, their video is downloaded to a temp folder and run through the same on-device pipeline as `context import <file> --local` (transcribed here unless --transcript is given, moments picked, a frame of each saved), and the result is the local folder shape {arec, dir, video, frames, source:{kind:'x', url, postId, author, video}}; --sync, --language, --tag, --folder and --no-frames are refused for X (code invalid_args, exit 2); for X, --out/--output names the take folder itself (empty, or --force); codes no_video (photos or text only), source_private (protected, deleted, age-restricted) and x_unreachable. Local files need --transcript <.vtt|.srt|Clipy transcript JSON> and are probed with ffprobe. A deterministic classifier scores how well the transcript stands alone and lists the timestamps where it is blind — v1 emits the transcript profile only, so those gaps are the honest statement of what the bundle cannot show. Reruns over the same source are idempotent. --sync additionally uploads the DERIVED bundle (never source media) to your private library.",
         ["--transcript", "--output", "--language", "--title", "--tag", "--folder", "--sync", "--no-frames", "--json"],
       ),
       cmdDoc("context read", "clipy context read <bundle-path|recording.arec> [--wait [--timeout <sec>]]", "Print a local bundle's recording.arec to stdout: plain, unpaged, uncoloured, for an agent to read directly. --wait is for a take still being processed (for example a path the Mac app's talk key just pasted): while the document's Status line says Preparing or another unfinished stage, it re-reads the same file every half second until the status is Complete, Partial or Failed or --timeout seconds pass (default 300), then prints it; on timeout it prints the document as it stands with a note on stderr. A document with no Status line is printed at once. It opens with a self-describing header (source, duration, classification, sufficiency) before the [MM:SS] transcript sections, so the first screen tells you what the document is and where it is blind. For a SYNCED document read it over MCP instead: get_context_document for metadata+classification without the transcript, then read_context_document with startMs/endMs for just the span you need."),
@@ -9659,11 +9838,46 @@ async function main(): Promise<void> {
       // `import` and `read` are reserved literals — they shadow any recording id
       // by that name, which is why they can never be confused for one.
       if (rest[0] === "import") {
-        if (!rest[1]) die("usage: clipy context import <youtube-url|loom-url|local-file> [--transcript <f>] [--output <dir>] [--sync] [--local [--out <dir>]]", 2);
+        if (!rest[1]) die("usage: clipy context import <youtube-url|loom-url|x-post-url|local-file> [--transcript <f>] [--output <dir>] [--sync] [--local [--out <dir>]]", 2);
         if (values.local && values.sync) {
           die("--sync uploads to your Clipy library; it does not go with --local", 2);
         }
         const localOut = ((values.out as string | undefined) ?? (values.output as string | undefined))?.trim() || undefined;
+        if (isXUrl(rest[1]) && !existsSync(resolve(rest[1]))) {
+          // An X post always becomes a local take (its video is downloaded and
+          // transcribed here), so it behaves the same with or without --local.
+          // Under --json a refusal is still exactly one JSON object on stdout.
+          const refuse = (message: string, remediation: string): never => {
+            if (json) {
+              process.stdout.write(`${JSON.stringify(errorEnvelope(new ImportError("invalid_args", message, remediation)), null, 2)}\n`);
+              process.exit(2);
+            }
+            die(message, 2);
+          };
+          if (values.sync) {
+            refuse("--sync does not work with X posts yet: an X post is watched on this machine only. Drop --sync.", "Re-run without --sync.");
+          }
+          const ignored = [
+            values.language !== undefined ? "--language" : null,
+            values.tag !== undefined ? "--tag" : null,
+            values.folder !== undefined ? "--folder" : null,
+            values["no-frames"] ? "--no-frames" : null,
+          ].filter((flag): flag is string => flag !== null);
+          if (ignored.length > 0) {
+            refuse(
+              `${ignored.join(", ")} ${ignored.length === 1 ? "does" : "do"} not apply to an X post: its video is transcribed on this machine following clipy local setup, and every key moment gets a frame. Drop ${ignored.length === 1 ? "it" : "them"}.`,
+              `Re-run without ${ignored.join(", ")}.`,
+            );
+          }
+          await cmdContextImportX(rest[1], {
+            transcriptPath: values.transcript as string | undefined,
+            out: localOut,
+            force: Boolean(values.force),
+            title: (values.title as string | undefined)?.trim() || undefined,
+            json,
+          });
+          return;
+        }
         if (values.local && existsSync(resolve(rest[1])) && statSync(resolve(rest[1])).isFile()) {
           // These shape a URL import or a library sync; a local file's take has
           // no use for them, so say so instead of dropping them silently.

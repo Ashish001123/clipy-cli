@@ -227,7 +227,7 @@ recording-library search.
 
 ## Import any video as context
 
-`clipy context import` turns a YouTube URL, a Loom share link, or a local video file into an agent-readable
+`clipy context import` turns a YouTube URL, a Loom share link, an X post with a video, or a local video file into an agent-readable
 bundle (`recording.arec` + byte-identical `recording.md` + `manifest.json` + `transcript.json`), and optionally into private
 Clipy memory.
 
@@ -243,6 +243,26 @@ machine and no media is downloaded unless it is needed. Loom needs no `yt-dlp` f
 a yt-dlp warning in `clipy doctor` does not block a Loom import; roughly one Loom in six has
 no transcript recorded and fails with `no_captions` rather than producing an empty bundle.
 Local files carry no captions, so they need `--transcript <.vtt|.srt|.json>`.
+
+### X (Twitter) posts
+
+```bash
+clipy context import https://x.com/<user>/status/<id> --json
+```
+
+An X post is read from X's public embed service on your machine, with no X
+account, login or API key. Its video is downloaded to a temp folder and goes
+through the same on-device pipeline as `clipy context import <file> --local`:
+transcribed here (X publishes no captions, so the first run needs
+`clipy models download english-fast` and `clipy speech install`), key moments
+picked, and a frame of each saved. The result is a local folder with
+`recording.arec`, the video, `transcript.json` and `frames/`; the AREC names
+the post's URL and author and quotes its text. `twitter.com`, `mobile.` and
+`t.co` links work, and a link ending in `/video/<n>` picks one of several
+videos. `--out` names the take folder itself (empty, or pass `--force`).
+`--sync` is not supported for X yet (`invalid_args`). Errors: `no_video` (photos or
+text only), `source_private` (protected, deleted or age-restricted),
+`x_unreachable`.
 
 With `--sync`, the server classifies the bundle: what kind of video it is and whether the
 words stand alone. Podcasts, interviews, and dictated content come back transcript-only; a

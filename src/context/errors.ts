@@ -15,6 +15,12 @@ export type ImportErrorCode =
   | "no_captions"
   /** Loom itself could not be reached, or answered with something unusable. */
   | "loom_unreachable"
+  /** X's public embed service could not be reached, or answered with something unusable. */
+  | "x_unreachable"
+  /** A flag that does not apply to this source (e.g. --sync on an X post). */
+  | "invalid_args"
+  /** The post exists but has no video to watch (photos or text only). */
+  | "no_video"
   /** The video exists but is private or password-protected, so it cannot be read. */
   | "source_private"
   | "no_video_stream"
