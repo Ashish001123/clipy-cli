@@ -435,6 +435,8 @@ export async function startVirtualDisplay(
   size: { width: number; height: number },
   run: Runner = realRunner,
   env: NodeJS.ProcessEnv = process.env,
+  /** Own process group, so a terminal's Ctrl-C reaches only the CLI, which then stops it in order. */
+  opts: { detached?: boolean } = {},
 ): Promise<VirtualDisplay> {
   if (!hasCommand(run, "Xvfb", env)) {
     throw new Error("--virtual-display needs Xvfb (Debian/Ubuntu: `sudo apt install xvfb`)");
@@ -444,6 +446,7 @@ export async function startVirtualDisplay(
   const xvfb = spawn("Xvfb", [display, "-screen", "0", `${size.width}x${size.height}x24`, "-nolisten", "tcp"], {
     stdio: "ignore",
     env,
+    detached: opts.detached === true,
   });
   const up = await waitFor(() => existsSync(`/tmp/.X11-unix/X${n}`) || hasExited(xvfb), 5000);
   if (!up || hasExited(xvfb)) {

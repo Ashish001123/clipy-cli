@@ -63,6 +63,7 @@ export const TRANSCRIBERS = [
   "assemblyai",
   "elevenlabs",
   "gemini",
+  "revai",
   "none",
 ] as const;
 export const LOCAL_MODELS: readonly LocalModel[] = ["english-fast", "multilingual"];
@@ -852,6 +853,7 @@ export function transcriptionFor(choice: string, key?: string): StoredTranscript
     case "assemblyai":
     case "elevenlabs":
     case "gemini":
+    case "revai":
       return { kind: choice, apiKey: key ?? "" };
     default:
       return { kind: "none" };

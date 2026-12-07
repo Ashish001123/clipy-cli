@@ -26,7 +26,7 @@ export type TranscriptionConfig =
   | { kind: "none" }
   | { kind: "local"; model: LocalModel }
   | { kind: "openai-compatible"; baseUrl: string; apiKey: string; model: string }
-  | { kind: "deepgram" | "assemblyai" | "elevenlabs" | "gemini"; apiKey: string; model?: string };
+  | { kind: "deepgram" | "assemblyai" | "elevenlabs" | "gemini" | "revai"; apiKey: string; model?: string };
 
 export interface TranscribeResult {
   segments: TranscriptSegment[];
@@ -133,7 +133,7 @@ export type StoredTranscription =
   | { kind: "local"; model?: LocalModel }
   | { kind: "openai" | "groq"; apiKey: string; model?: string }
   | { kind: "openai-compatible"; baseUrl: string; apiKey?: string; model: string }
-  | { kind: "deepgram" | "assemblyai" | "elevenlabs" | "gemini"; apiKey: string; model?: string };
+  | { kind: "deepgram" | "assemblyai" | "elevenlabs" | "gemini" | "revai"; apiKey: string; model?: string };
 
 /** What `saveConfig` merges into the file. */
 export interface StoredConfigPatch {

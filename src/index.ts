@@ -27,6 +27,17 @@ import { pathToFileURL } from "node:url";
 import { createServer } from "node:net";
 import { createServer as createHttpServer } from "node:http";
 import { CLIPY_SKILL_MD } from "./skill.js";
+import { joinMeeting } from "./meeting.js";
+import {
+  END_REASON_TEXT,
+  hasCommand as meetingHasCommand,
+  isMeetingPlatform,
+  MEETING_ALONE_MS,
+  MEETING_LOBBY_MS,
+  MEETING_MAX_MS,
+  parseMeetingLink,
+  PLATFORM_NAMES,
+} from "./meetingCapture.js";
 import { attachCdpDiagnostics, type CdpDiagnostics, type DiagnosticsLevel } from "./cdpDiagnostics.js";
 import {
   SETUP_TARGETS,
@@ -76,6 +87,19 @@ import { cmdContextRead } from "./context/readCmd.js";
 import { errorEnvelope } from "./context/errors.js";
 import { supportsWebp } from "./context/ffmpeg.js";
 import { renderProofFrames } from "./proofFrames.js";
+import {
+  checkSummary,
+  formatSize,
+  frameMomentSeconds,
+  readImageSize,
+  renderProofMarkdown,
+  roundSeconds,
+  watchLinkAt,
+  type ImageSize,
+  type ProofCheck,
+  type ProofPair,
+  type ProofVerdict,
+} from "./proofEvidence.js";
 import {
   cmdAnalytics,
   cmdComment,
@@ -172,6 +196,13 @@ const c = {
 function die(message: string, code = 1): never {
   process.stderr.write(`${c.red("error:")} ${message}\n`);
   process.exit(code);
+}
+
+/** The last value of a flag that may be repeated (single-value commands keep
+ *  the old "last one wins" behaviour of a non-repeatable flag). */
+function lastValue(v: unknown): string | undefined {
+  const last = Array.isArray(v) ? v[v.length - 1] : v;
+  return last == null ? undefined : String(last);
 }
 
 // ---------------------------------------------------------------------------
@@ -687,6 +718,8 @@ ${c.bold("RECORDINGS")}
     --no-frames       With --sync: take the verdict but never download media
     --json            Print {bundlePath, profile, classification, frames, …}
   context read <bundle-path>        Print a local bundle's recording.arec
+                    --wait waits (up to --timeout, default 300 s) while a
+                    take is still being prepared, then prints it
   download <id> [-o <path>]         Download the MP4
   open <id>                         Open the share page in your browser
   wait <id> [--for transcript|summary|both] [--timeout <sec>]
@@ -746,10 +779,43 @@ ${c.bold("PROOF")} ${c.dim("(tool-neutral evidence; needs an ingest-scoped API k
     --hold <sec>      Seconds to show each frame (default 3; 0.25–30)
     --width/--height  Even output dimensions, 320–3840 (default 1280×720)
   proof --video <webm|mp4>          Upload a video the agent/tool already recorded
+    --check <claim> --verdict pass|fail [--observed <text>]
+                      A claim the proof shows, with your verdict; repeat per
+                      claim. With --frame, one per frame in order; with
+                      --video, start the claim with its second ("12: ...")
+  proof --before <img> --after <img> [--label <text>] ...
+                                    Before/after screenshot pairs, shown in order.
+                                    Each pair must be the same size (or pass
+                                    --allow-size-mismatch); the video takes
+                                    their size unless --width/--height is given
+    --pr-markdown     Print a GitHub-ready Markdown table (claims or pairs, each
+                      linked to its moment with ?t=) plus the watch and .arec
+                      links; paste it into the PR. --json adds it as "markdown"
     --for <id|url>    Link the proof back to the recording it verifies
     --title/--description/--type/--note/--wait/--json
                       Same metadata, narration, processing wait, and JSON result
                       contract as record; no browser automation dependency
+
+${c.bold("MEETINGS")} ${c.dim("(Linux only for now; needs an ingest-scoped API key unless --no-upload)")}
+  meet join <meeting link>          Send a bot into a Google Meet, Microsoft Teams
+                                    or Jitsi call as a guest, record it and upload
+                                    it as a Clipy recording. The bot posts a notice
+                                    in the meeting chat before recording anything
+                                    and leaves if it cannot; "@clipy stop" in the
+                                    chat or Ctrl-C ends it. ${c.dim("Needs Xvfb, PulseAudio,")}
+                                    ${c.dim("ffmpeg and Google Chrome.")}
+    --name <who>      Whose meeting it is: the bot joins as
+                      "Clipy Notetaker (<who>)"
+    --title <t>       Recording title
+    --max <sec>       Leave after this long (default 14400, 4 hours)
+    --lobby-timeout <sec>  Give up if nobody lets the bot in (default 600)
+    --alone-timeout <sec>  Leave once everyone else has gone (default 120)
+    --platform meet|teams|jitsi  For a self-hosted Jitsi or a test page
+    --profile-dir <d> A Chrome profile signed in to Google (Meet often refuses
+                      guests that join from servers)
+    --no-upload       Keep the MP4 and its speaker timeline locally
+    --out <dir>       Where the MP4 and meeting.speakers.json are written
+    --json            Print {id, shareUrl, contextUrl, sizeBytes, meeting}
 
 ${c.bold("RECORD")} ${c.dim("(needs an API key with the \"ingest\" permission)")}
   record --url <http(s) url> [--for <sec>] [--title <t>] [--wait]
@@ -905,7 +971,7 @@ ${c.bold("LOCAL")} ${c.dim("(--local: no Clipy account, nothing uploaded)")}
   local setup [flags]               Choose who picks spoken moments and who transcribes
     --model-provider openrouter|openai|gemini|groq|ollama|lmstudio|custom|none
     --model-key -  --model <name>  --base-url <url>
-    --transcribe local-english|local-multilingual|openai|groq|deepgram|assemblyai|elevenlabs|gemini|none
+    --transcribe local-english|local-multilingual|openai|groq|deepgram|assemblyai|elevenlabs|gemini|revai|none
     --transcribe-key -
                       ${c.dim("A key of - is read from stdin. Better still, set")}
                       ${c.dim("CLIPY_MODEL_API_KEY or CLIPY_TRANSCRIBE_API_KEY in your")}
@@ -3051,6 +3117,37 @@ interface ProofOpts {
   verificationFor?: string;
   /** --local: build the AREC on this machine instead of uploading. */
   local?: { out?: string; force?: boolean };
+  /** --check/--verdict/--observed: claims with the agent's verdict. */
+  checks: string[];
+  verdicts: string[];
+  observed: string[];
+  /** --before/--after/--label: before/after screenshot pairs. */
+  beforePaths: string[];
+  afterPaths: string[];
+  labels: string[];
+  /** --pr-markdown: print the GitHub-ready Markdown block on stdout. */
+  prMarkdown: boolean;
+  allowSizeMismatch: boolean;
+  /** No --width/--height given: before/after sizes the video to the screenshots. */
+  sizeFromPairs: boolean;
+}
+
+const PROOF_USAGE =
+  "usage: clipy proof (--frame <image> ... | --video <webm|mp4> | --before <image> --after <image> ...) " +
+  "[--caption <text> ...] [--check <claim> --verdict pass|fail [--observed <text>] ...] [--pr-markdown]";
+
+/** Output size for a before/after proof: the largest screenshot, kept within
+ *  the encoder's even 320 to 3840 bounds. The frames letterbox into it. */
+function pairVideoSize(sizes: ImageSize[]): { width: number; height: number } {
+  const maxWidth = Math.max(...sizes.map((size) => size.width));
+  const maxHeight = Math.max(...sizes.map((size) => size.height));
+  const scale = Math.min(1, 3840 / maxWidth, 3840 / maxHeight);
+  const even = (value: number) => Math.min(3840, Math.max(320, Math.floor((value * scale) / 2) * 2));
+  return { width: even(maxWidth), height: even(maxHeight) };
+}
+
+function proofCheckText(check: { claim: string; verdict: ProofVerdict; observed?: string }): string {
+  return `${check.verdict.toUpperCase()}: ${check.claim}${check.observed ? `. Observed: ${check.observed}` : ""}`;
 }
 
 /**
@@ -3059,12 +3156,29 @@ interface ProofOpts {
  * knows nothing about Playwright, OBU, Computer Use, or browser ownership.
  */
 async function cmdProof(ctx: Ctx, opts: ProofOpts): Promise<void> {
-  const hasFrames = opts.framePaths.length > 0;
+  const hasPairs = opts.beforePaths.length > 0 || opts.afterPaths.length > 0;
   const hasVideo = Boolean(opts.videoPath);
-  if (hasFrames === hasVideo) {
-    die("usage: clipy proof (--frame <image> ... | --video <webm|mp4>) [--caption <text> ...]", 2);
+  if ([opts.framePaths.length > 0, hasVideo, hasPairs].filter(Boolean).length !== 1) {
+    die(PROOF_USAGE, 2);
   }
-  if (!hasFrames && opts.captions.length > 0) {
+  if (hasPairs) {
+    if (opts.beforePaths.length !== opts.afterPaths.length) {
+      die(
+        `--before count (${opts.beforePaths.length}) must match --after count (${opts.afterPaths.length}): give one --after for each --before, in the same order`,
+        2,
+      );
+    }
+    if (opts.labels.length > 0 && opts.labels.length !== opts.beforePaths.length) {
+      die(`--label count (${opts.labels.length}) must match the number of before/after pairs (${opts.beforePaths.length})`, 2);
+    }
+    if (opts.captions.length > 0) die("--caption is not used with --before/--after; name each pair with --label", 2);
+    if (opts.checks.length > 0) {
+      die("--check goes with --frame or --video; a before/after proof compares screenshots, so name each pair with --label", 2);
+    }
+  } else if (opts.labels.length > 0) {
+    die("--label names a before/after pair; use it with --before and --after", 2);
+  }
+  if (!hasPairs && opts.framePaths.length === 0 && opts.captions.length > 0) {
     die("--caption is only valid with --frame", 2);
   }
   if (opts.captions.length > 0 && opts.captions.length !== opts.framePaths.length) {
@@ -3073,6 +3187,118 @@ async function cmdProof(ctx: Ctx, opts: ProofOpts): Promise<void> {
       2,
     );
   }
+
+  // Claims with verdicts: one --verdict (and optionally one --observed) per --check.
+  if (opts.checks.length === 0 && (opts.verdicts.length > 0 || opts.observed.length > 0)) {
+    die('in proof, --verdict and --observed go with --check: --check "<claim>" --verdict pass|fail', 2);
+  }
+  if (opts.verdicts.length !== opts.checks.length) {
+    die(
+      `--verdict count (${opts.verdicts.length}) must match --check count (${opts.checks.length}): give pass or fail for each --check`,
+      2,
+    );
+  }
+  if (opts.observed.length > 0 && opts.observed.length !== opts.checks.length) {
+    die(`--observed count (${opts.observed.length}) must match --check count (${opts.checks.length}), or leave --observed out`, 2);
+  }
+  if (opts.framePaths.length > 0 && opts.checks.length > 0 && opts.checks.length !== opts.framePaths.length) {
+    die(
+      `--check count (${opts.checks.length}) must match --frame count (${opts.framePaths.length}): each claim is shown by its own screenshot, in order`,
+      2,
+    );
+  }
+  const checks: ProofCheck[] = opts.checks.map((raw, index) => {
+    const verdict = opts.verdicts[index].toLowerCase();
+    if (verdict !== "pass" && verdict !== "fail") die(`--verdict must be pass or fail (got "${opts.verdicts[index]}")`, 2);
+    let claim = raw.trim();
+    let atSeconds = frameMomentSeconds(index, opts.holdSeconds);
+    if (hasVideo) {
+      // A video has no frames to pin a claim to, so the claim says when it shows.
+      const timed = /^(\d+(?:\.\d+)?)\s*s?\s*:\s*(.+)$/.exec(claim);
+      if (!timed) {
+        die(`with --video each --check starts with the second that shows it, e.g. --check "12: Save is enabled" (got "${raw}")`, 2);
+      }
+      atSeconds = roundSeconds(parseFloat(timed[1]));
+      claim = timed[2].trim();
+    }
+    if (!claim) die("--check needs the claim text", 2);
+    const observed = opts.observed[index]?.trim() || undefined;
+    return {
+      claim,
+      verdict: verdict as ProofVerdict,
+      ...(observed ? { observed } : {}),
+      atSeconds,
+      ...(hasVideo ? {} : { frameIndex: index }),
+    };
+  });
+  if (opts.prMarkdown && opts.local) {
+    die("--pr-markdown links the uploaded recording; --local uploads nothing, so leave one of them out", 2);
+  }
+
+  // Before/after pairs become ordinary frames: before 1, after 1, before 2, ...
+  // Each pair must be the same size, or the comparison is not like for like.
+  const pairs: ProofPair[] = [];
+  let renderFramePaths = opts.framePaths;
+  let frameCaptions = opts.framePaths.map((_frame, index) => {
+    const caption = opts.captions[index]?.trim() ?? "";
+    const check = checks[index];
+    if (!check) return caption;
+    return `${proofCheckText(check)}${caption ? `. ${caption}` : ""}`;
+  });
+  let width = opts.width;
+  let height = opts.height;
+  if (hasPairs) {
+    renderFramePaths = [];
+    frameCaptions = [];
+    const sizes: ImageSize[] = [];
+    const mismatches: string[] = [];
+    opts.beforePaths.forEach((beforePath, index) => {
+      const afterPath = opts.afterPaths[index];
+      const label = opts.labels[index]?.trim() || undefined;
+      const name = label ? `pair ${index + 1} ("${label}")` : `pair ${index + 1}`;
+      const sizeOf = (path: string, side: string): ImageSize => {
+        const absolute = resolve(path);
+        if (!existsSync(absolute) || !statSync(absolute).isFile()) {
+          die(`${side} image for ${name} does not exist: ${absolute}`, 2);
+        }
+        const size = readImageSize(absolute);
+        if (!size) die(`could not read the size of the ${side} image for ${name} (use PNG, JPEG or WebP): ${absolute}`, 2);
+        return size;
+      };
+      const beforeSize = sizeOf(beforePath, "--before");
+      const afterSize = sizeOf(afterPath, "--after");
+      if (beforeSize.width !== afterSize.width || beforeSize.height !== afterSize.height) {
+        mismatches.push(`${name}: before is ${formatSize(beforeSize)}, after is ${formatSize(afterSize)}`);
+      }
+      sizes.push(beforeSize, afterSize);
+      renderFramePaths.push(beforePath, afterPath);
+      const suffix = label ?? `pair ${index + 1}`;
+      frameCaptions.push(`Before: ${suffix}`, `After: ${suffix}`);
+      pairs.push({
+        ...(label ? { label } : {}),
+        beforeAtSeconds: frameMomentSeconds(index * 2, opts.holdSeconds),
+        afterAtSeconds: frameMomentSeconds(index * 2 + 1, opts.holdSeconds),
+        beforeSize,
+        afterSize,
+      });
+    });
+    if (mismatches.length > 0) {
+      if (!opts.allowSizeMismatch) {
+        die(
+          `before and after screenshots must be the same size so reviewers compare like for like:\n  ${mismatches.join("\n  ")}\n` +
+            "Capture both at the same viewport (same window size and device scale factor, and the same full-page or visible-area mode), " +
+            "or pass --allow-size-mismatch to letterbox them anyway.",
+          2,
+        );
+      }
+      if (!opts.json) {
+        for (const mismatch of mismatches) process.stderr.write(`${c.yellow("warning:")} size differs, ${mismatch}\n`);
+      }
+    }
+    if (opts.sizeFromPairs) ({ width, height } = pairVideoSize(sizes));
+  }
+  const hasFrames = renderFramePaths.length > 0;
+  const defaultTitle = hasPairs ? "Before and after" : "Agent verification proof";
   if (maxPassRef(opts.notes) > 0) {
     die('proof notes use absolute timestamps such as --note "3: saved state"; passN notes need record --viewports', 2);
   }
@@ -3094,7 +3320,7 @@ async function cmdProof(ctx: Ctx, opts: ProofOpts): Promise<void> {
         out: opts.local.out,
         force: opts.local.force,
         json: opts.json,
-        inputs: [...opts.framePaths, ...(opts.videoPath ? [opts.videoPath] : [])],
+        inputs: [...renderFramePaths, ...(opts.videoPath ? [opts.videoPath] : [])],
         // Frames make a silent video; a supplied --video may have speech.
         speech: Boolean(opts.videoPath),
         speechFile: opts.videoPath,
@@ -3116,28 +3342,32 @@ async function cmdProof(ctx: Ctx, opts: ProofOpts): Promise<void> {
     if (hasFrames) {
       mkdirSync(tmpDir, { recursive: true });
       videoPath = join(tmpDir, "proof.mp4");
-      log(c.dim(`assembling ${opts.framePaths.length} proof frame${opts.framePaths.length === 1 ? "" : "s"}…`));
+      log(c.dim(`assembling ${renderFramePaths.length} proof frame${renderFramePaths.length === 1 ? "" : "s"}…`));
       const rendered = await renderProofFrames({
-        framePaths: opts.framePaths,
+        framePaths: renderFramePaths,
         outputPath: videoPath,
         holdSeconds: opts.holdSeconds,
-        width: opts.width,
-        height: opts.height,
+        width,
+        height,
         notify: log,
       });
       generatedVideo = true;
       durationSeconds = rendered.durationSeconds;
-      opts.captions.forEach((caption, index) => {
+      frameCaptions.forEach((caption, index) => {
         const text = caption.trim();
         if (!text) return;
         narrationNotes.push({
           startMs: Math.round(index * opts.holdSeconds * 1000),
           endMs: Math.round((index + 1) * opts.holdSeconds * 1000),
-          text: `[proof frame ${index + 1}/${opts.framePaths.length}] ${text}`,
+          text: `[proof frame ${index + 1}/${renderFramePaths.length}] ${text}`,
         });
       });
     } else if (!existsSync(videoPath)) {
       throw new Error(`proof video does not exist: ${videoPath}`);
+    } else {
+      for (const check of checks) {
+        narrationNotes.push({ startMs: Math.round(check.atSeconds * 1000), text: proofCheckText(check) });
+      }
     }
 
     narrationNotes.sort((a, b) => a.startMs - b.startMs);
@@ -3150,13 +3380,13 @@ async function cmdProof(ctx: Ctx, opts: ProofOpts): Promise<void> {
       // the middle of its hold so the screenshot is that frame.
       const local: Array<NarrationNote & { frameAtMs?: number }> = narrationNotes.filter((n) => !/^\[proof frame \d+\/\d+\]/.test(n.text)).map((n) => ({ ...n }));
       const holdMs = Math.round(opts.holdSeconds * 1000);
-      opts.framePaths.forEach((_frame, index) => {
-        const caption = opts.captions[index]?.trim();
+      renderFramePaths.forEach((_frame, index) => {
+        const caption = frameCaptions[index]?.trim();
         local.push({
           startMs: index * holdMs,
           endMs: (index + 1) * holdMs,
           frameAtMs: index * holdMs + Math.floor(holdMs / 2),
-          text: `[proof frame ${index + 1}/${opts.framePaths.length}]${caption ? ` ${caption}` : ""}`,
+          text: `[proof frame ${index + 1}/${renderFramePaths.length}]${caption ? ` ${caption}` : ""}`,
         });
       });
       local.sort((a, b) => a.startMs - b.startMs);
@@ -3166,7 +3396,7 @@ async function cmdProof(ctx: Ctx, opts: ProofOpts): Promise<void> {
           videoPath,
           moveVideo: generatedVideo,
           prepared,
-          title: opts.name ?? "Agent verification proof",
+          title: opts.name ?? defaultTitle,
           description: opts.description,
           expectedResult: opts.expectedResult,
           recordingKind: opts.recordingKind,
@@ -3175,9 +3405,11 @@ async function cmdProof(ctx: Ctx, opts: ProofOpts): Promise<void> {
           json: opts.json,
         },
         {
-          source: hasFrames
-            ? { kind: "proof-frames", frameCount: opts.framePaths.length, holdSeconds: opts.holdSeconds, durationSeconds }
-            : { kind: "proof-video" },
+          source: hasPairs
+            ? { kind: "proof-before-after", pairCount: pairs.length, frameCount: renderFramePaths.length, holdSeconds: opts.holdSeconds, durationSeconds }
+            : hasFrames
+              ? { kind: "proof-frames", frameCount: renderFramePaths.length, holdSeconds: opts.holdSeconds, durationSeconds }
+              : { kind: "proof-video" },
         },
       );
       if (!ok) process.exitCode = 1;
@@ -3186,7 +3418,7 @@ async function cmdProof(ctx: Ctx, opts: ProofOpts): Promise<void> {
 
     const uploaded = await uploadVideoToClipy(ctx, {
       videoPath,
-      name: opts.name ?? "Agent verification proof",
+      name: opts.name ?? defaultTitle,
       description: opts.description,
       narration: narrationNotes.length > 0 ? { notes: narrationNotes } : undefined,
       recordingKind: opts.recordingKind,
@@ -3215,14 +3447,38 @@ async function cmdProof(ctx: Ctx, opts: ProofOpts): Promise<void> {
       await waitForArtifacts(ctx, uploaded.publicId);
     }
 
-    const source = hasFrames
+    const source = hasPairs
       ? {
-          kind: "proof-frames",
-          frameCount: opts.framePaths.length,
+          kind: "proof-before-after",
+          pairCount: pairs.length,
+          frameCount: renderFramePaths.length,
           holdSeconds: opts.holdSeconds,
           durationSeconds,
         }
-      : { kind: "proof-video", container: uploaded.container };
+      : hasFrames
+        ? {
+            kind: "proof-frames",
+            frameCount: renderFramePaths.length,
+            holdSeconds: opts.holdSeconds,
+            durationSeconds,
+          }
+        : { kind: "proof-video", container: uploaded.container };
+    const markdown =
+      opts.prMarkdown || checks.length > 0 || pairs.length > 0
+        ? renderProofMarkdown({
+            title: opts.name ?? defaultTitle,
+            shareUrl: uploaded.shareUrl,
+            contextUrl: uploaded.contextUrl,
+            checks,
+            pairs,
+            frames: hasPairs
+              ? []
+              : frameCaptions
+                  .map((caption, index) => ({ caption, atSeconds: frameMomentSeconds(index, opts.holdSeconds) }))
+                  .filter((frame) => frame.caption),
+          })
+        : undefined;
+    const at = (seconds: number) => ({ atSeconds: seconds, url: watchLinkAt(uploaded.shareUrl, seconds) });
     if (opts.json) {
       printJson({
         id: uploaded.publicId,
@@ -3231,10 +3487,41 @@ async function cmdProof(ctx: Ctx, opts: ProofOpts): Promise<void> {
         sizeBytes: uploaded.sizeBytes,
         source,
         ...(verificationFor ? { verifies: verificationFor } : {}),
+        ...(checks.length > 0
+          ? {
+              summary: checkSummary(checks),
+              checks: checks.map((check) => ({
+                claim: check.claim,
+                verdict: check.verdict,
+                ...(check.observed ? { observed: check.observed } : {}),
+                ...at(check.atSeconds),
+              })),
+            }
+          : {}),
+        ...(pairs.length > 0
+          ? {
+              pairs: pairs.map((pair) => ({
+                ...(pair.label ? { label: pair.label } : {}),
+                before: { ...at(pair.beforeAtSeconds), ...pair.beforeSize },
+                after: { ...at(pair.afterAtSeconds), ...pair.afterSize },
+              })),
+            }
+          : {}),
+        ...(markdown ? { markdown } : {}),
       });
+    } else if (opts.prMarkdown && markdown) {
+      // stdout is only the Markdown, so it pipes into `gh pr comment --body-file -`.
+      process.stderr.write(`${c.green("✓")} proof uploaded: ${c.bold(uploaded.shareUrl)}\n`);
+      process.stdout.write(markdown);
     } else {
       process.stdout.write(`${c.green("✓")} proof uploaded — ${c.bold(uploaded.shareUrl)}\n`);
       process.stdout.write(`${c.dim("agent context:")} ${uploaded.contextUrl}\n`);
+      if (checks.length > 0) {
+        const { passed, failed } = checkSummary(checks);
+        process.stdout.write(`${c.dim("checks:")} ${passed} passed, ${failed} failed ${c.dim("(add --pr-markdown for the PR table)")}\n`);
+      } else if (pairs.length > 0) {
+        process.stdout.write(`${c.dim("before/after pairs:")} ${pairs.length} ${c.dim("(add --pr-markdown for the PR table)")}\n`);
+      }
     }
   } catch (error) {
     failure = error as Error;
@@ -3245,6 +3532,179 @@ async function cmdProof(ctx: Ctx, opts: ProofOpts): Promise<void> {
     if (prepared && !localStarted) await releaseLocalOut(prepared.dir);
   }
   if (failure) die(failure.message);
+}
+
+// ---------------------------------------------------------------------------
+// meet join: a bot joins a meeting as a guest, posts a recording notice, records
+// the call on a private X display and uploads it like proof --video.
+// ---------------------------------------------------------------------------
+
+interface MeetJoinOpts {
+  url: string;
+  platform?: string;
+  owner?: string;
+  title?: string;
+  maxSec: number;
+  lobbySec: number;
+  aloneSec: number;
+  profileDir?: string;
+  chrome?: string;
+  outDir?: string;
+  upload: boolean;
+  json: boolean;
+}
+
+function findChrome(explicit: string | undefined): string | null {
+  if (explicit) return existsSync(explicit) ? resolve(explicit) : null;
+  for (const name of ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"]) {
+    if (meetingHasCommand(name)) return name;
+  }
+  return null;
+}
+
+async function cmdMeetJoin(ctx: Ctx, opts: MeetJoinOpts): Promise<void> {
+  if (process.platform !== "linux") {
+    die("clipy meet join runs on Linux for now: it needs a private X display (Xvfb) and its own PulseAudio server.", 2);
+  }
+  if (opts.platform && !isMeetingPlatform(opts.platform)) die("--platform must be meet, teams or jitsi", 2);
+  const link = parseMeetingLink(opts.url, opts.platform && isMeetingPlatform(opts.platform) ? opts.platform : undefined);
+  if (!link.ok) die(link.error, 2);
+  if (opts.upload) requireKey(ctx);
+  const chrome = findChrome(opts.chrome);
+  if (!chrome) die("clipy meet join needs Google Chrome or Chromium (or pass --chrome <path>).");
+  for (const tool of ["ffmpeg", "Xvfb"]) {
+    if (!meetingHasCommand(tool)) die(`clipy meet join needs ${tool} (Debian/Ubuntu: sudo apt install ${tool === "Xvfb" ? "xvfb" : "ffmpeg"}).`);
+  }
+  const keepDir = Boolean(opts.outDir) || !opts.upload;
+  const outDir = resolve(opts.outDir ?? join(tmpdir(), `clipy-meeting-${randomUUID()}`));
+  const log = (message: string) => {
+    if (!opts.json) process.stderr.write(`${c.dim(message)}\n`);
+  };
+  log(`joining ${PLATFORM_NAMES[link.platform]} as a guest…`);
+  const result = await joinMeeting({
+    url: link.url,
+    platform: link.platform,
+    owner: opts.owner,
+    maxMs: opts.maxSec * 1000,
+    lobbyMs: opts.lobbySec * 1000,
+    aloneMs: opts.aloneSec * 1000,
+    profileDir: opts.profileDir ? resolve(opts.profileDir) : undefined,
+    chrome,
+    width: 1280,
+    height: 720,
+    outDir,
+    log,
+  });
+  const meeting = {
+    platform: result.platform,
+    botName: result.botName,
+    endReason: result.endReason,
+    endReasonText: END_REASON_TEXT[result.endReason],
+    durationMs: result.durationMs,
+    participants: result.participants,
+    speakers: result.speakers,
+    ...(result.partial ? { partial: true } : {}),
+    ...(result.error ? { error: result.error } : {}),
+  };
+  if (!result.file && result.rawFile) {
+    // The meeting was recorded but the MP4 could not be finished (a full disk,
+    // say). The raw capture is the only copy: keep it and say where it is.
+    if (opts.json) {
+      printJson({ ok: false, recorded: true, finished: false, rawFile: result.rawFile, meeting });
+      process.exit(1);
+    }
+    die(
+      `The meeting was recorded, but the MP4 could not be finished${result.error ? ` (${result.error})` : ""}.\n` +
+        `The full recording is kept at ${result.rawFile}. Convert it with: ffmpeg -i ${result.rawFile} -c copy meeting.mp4, then: clipy upload meeting.mp4`,
+    );
+  }
+  if (!result.file) {
+    if (!keepDir) rmSync(outDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    const screenshot = keepDir ? result.screenshot : null;
+    if (opts.json) {
+      printJson({ ok: false, recorded: false, meeting, ...(screenshot ? { screenshot } : {}) });
+      process.exit(1);
+    }
+    die(
+      `${END_REASON_TEXT[result.endReason]}${result.error ? ` (${result.error})` : ""} Nothing was recorded.` +
+        (screenshot ? `\nWhat the bot saw: ${screenshot}` : ""),
+    );
+  }
+  log(`${END_REASON_TEXT[result.endReason]} Recorded ${fmtDuration(result.durationMs / 1000)}.`);
+  if (result.partial) log(`recording stopped early${result.error ? ` (${result.error})` : ""}; uploading what was captured.`);
+  if (!opts.upload) {
+    if (opts.json) {
+      printJson({ file: result.file, speakersFile: result.sidecar, sizeBytes: result.sizeBytes, meeting });
+    } else {
+      process.stdout.write(`${c.green("✓")} meeting recorded: ${c.bold(result.file)}\n`);
+      process.stdout.write(`${c.dim("speaker timeline:")} ${result.sidecar}\n`);
+    }
+    return;
+  }
+  let uploaded: UploadedRecording;
+  try {
+    uploaded = await uploadVideoToClipy(ctx, {
+      videoPath: result.file,
+      name: opts.title ?? `${PLATFORM_NAMES[result.platform]} meeting, ${new Date().toISOString().slice(0, 10)}`,
+      nameIsUserProvided: Boolean(opts.title),
+      recordingKind: "discussion_talk",
+      sourceVersion: `cli-meet/${VERSION}`,
+      log,
+    });
+  } catch (error) {
+    const fail: (code: string, message: string, remediation: string, partial: Record<string, unknown>) => never = (
+      code,
+      message,
+      remediation,
+      partial,
+    ) => failure({ json: opts.json, die }, code, message, remediation, 1, partial);
+    const message = (error as Error).message;
+    const status = (error as { status?: number }).status;
+    const local = { file: result.file, speakersFile: result.sidecar, meeting };
+    // A coded pending answer from /complete names a recording that exists or is
+    // being committed (AGENTS.md: an upload that may have committed is never a
+    // plain failure). Uploading the file again would create a duplicate.
+    const stranded = (error as { publicId?: string }).publicId;
+    if (stranded) {
+      const partial = { id: stranded, shareUrl: `${ctx.apiUrl}/video/${stranded}`, ...local };
+      if ((error as { code?: string }).code === "access_mode_pending") {
+        fail(
+          "sharing_not_applied",
+          `uploaded as ${stranded}, but its sharing could not be applied, so it may still be readable at the account's default access`,
+          `Do not upload again. Set the sharing on the existing recording: clipy share ${stranded} private`,
+          partial,
+        );
+      }
+      fail(
+        "upload_unconfirmed",
+        `uploaded as ${stranded}, but the server did not confirm its completion: ${message}`,
+        `Do not upload again; the recording exists. Check it with: clipy show ${stranded}`,
+        partial,
+      );
+    }
+    const keep = `The meeting recording is kept at ${result.file}.`;
+    if (status === 401) fail("auth_required", message, `Run \`clipy login\` to set a new key, then upload it with: clipy upload ${result.file}. ${keep}`, local);
+    if (status === 429 || (status === 403 && /pro|allowance|recordings or|minutes/i.test(message))) {
+      fail("quota_exceeded", message, `Report the limit to the user and stop; retrying only burns it. ${keep}`, local);
+    }
+    if (status === 403) {
+      fail("wrong_scope", message, `The key needs "ingest": run \`clipy login\` again, then: clipy upload ${result.file}. ${keep}`, local);
+    }
+    fail("unknown", message, `Nothing reached your library. ${keep} Upload it once with: clipy upload ${result.file}`, local);
+  }
+  if (!keepDir) rmSync(outDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  if (opts.json) {
+    printJson({
+      id: uploaded.publicId,
+      shareUrl: uploaded.shareUrl,
+      contextUrl: uploaded.contextUrl,
+      sizeBytes: uploaded.sizeBytes,
+      meeting,
+    });
+  } else {
+    process.stdout.write(`${c.green("✓")} meeting uploaded: ${c.bold(uploaded.shareUrl)}\n`);
+    process.stdout.write(`${c.dim("agent context:")} ${uploaded.contextUrl}\n`);
+  }
 }
 
 /**
@@ -8553,7 +9013,7 @@ async function cmdAgents(
 // contract changes.
 // ---------------------------------------------------------------------------
 
-const GUIDE_SCHEMA_VERSION = 22;
+const GUIDE_SCHEMA_VERSION = 23;
 
 /** The stable machine-readable failure taxonomy carried in `--json` error
  *  envelopes. Codes are the contract; messages are not. Published through the
@@ -8569,6 +9029,7 @@ const GUIDE_ERROR_CODES: ReadonlyArray<{
   { code: "loom_unreachable", meaning: "loom.com or its transcript CDN could not be reached, or answered with something unusable", retryable: true, remediation: "usually transient, so re-run the SAME command once after a short pause; if it repeats, it is a network/proxy problem, not a bad link" },
   { code: "source_private", meaning: "the video exists but is private or password-protected, so its transcript cannot be read", retryable: false, remediation: "ask the owner for a public share link, or import an exported copy with --transcript; re-running the same URL cannot help" },
   { code: "ytdlp_missing", meaning: "yt-dlp could not be resolved or auto-installed", retryable: true, remediation: "let Clipy auto-install it into ~/.clipy/bin, or install it yourself (brew install yt-dlp / pipx install yt-dlp), then re-run; `clipy doctor --json` reports the path it tried" },
+  { code: "youtube_sign_in_required", meaning: "YouTube asked this machine to sign in before sharing captions (common on cloud servers, VPNs and CI)", retryable: false, remediation: "do NOT loop. Tell the user to run the import on their own computer, or to re-run with CLIPY_YTDLP_COOKIES_FROM_BROWSER=chrome (or firefox, safari, edge, brave) so yt-dlp uses their browser's YouTube session locally" },
   { code: "ytdlp_download_403", meaning: "YouTube refused the media download (frames could not be extracted)", retryable: false, remediation: "the CLI already retried internally — do NOT loop. If the transcript synced, the import is usable: report frames as pending and re-run the same command later" },
   { code: "ffmpeg_missing", meaning: "ffmpeg/ffprobe is not installed or not on PATH", retryable: true, remediation: "brew install ffmpeg (macOS) / sudo apt install ffmpeg (Linux) / winget install Gyan.FFmpeg, then re-run the same command" },
   { code: "no_video_stream", meaning: "the file carries no decodable video track", retryable: false, remediation: "audio-only source — import transcript-only with --no-frames, or supply the real video file" },
@@ -8672,7 +9133,7 @@ function cmdGuide(json: boolean): void {
         "Compile ANY video into a local Clipy context bundle — a directory holding recording.arec (the canonical agent-facing Markdown document), a byte-identical recording.md compatibility copy, manifest.json (provenance, versions, sufficiency report) and transcript.json. YouTube URLs resolve on YOUR machine via a Clipy-managed yt-dlp (auto-installed into ~/.clipy/bin on first use, with a disclosure); creator captions are preferred over auto-captions and NO media is downloaded. Loom share links (loom.com/share/<32-hex-id>) use Loom's own published transcript over plain HTTPS — no yt-dlp is needed and none is installed, so `clipy doctor`'s yt-dlp check does not gate a Loom import; roughly one Loom in six has no transcript recorded and fails with `no_captions` rather than emitting an empty bundle, and Loom's transcript is machine-generated so it is recorded as auto_captions. Local files need --transcript <.vtt|.srt|Clipy transcript JSON> and are probed with ffprobe. A deterministic classifier scores how well the transcript stands alone and lists the timestamps where it is blind — v1 emits the transcript profile only, so those gaps are the honest statement of what the bundle cannot show. Reruns over the same source are idempotent. --sync additionally uploads the DERIVED bundle (never source media) to your private library.",
         ["--transcript", "--output", "--language", "--title", "--tag", "--folder", "--sync", "--no-frames", "--json"],
       ),
-      cmdDoc("context read", "clipy context read <bundle-path>", "Print a local bundle's recording.arec to stdout: plain, unpaged, uncoloured, for an agent to read directly. It opens with a self-describing header (source, duration, classification, sufficiency) before the [MM:SS] transcript sections, so the first screen tells you what the document is and where it is blind. For a SYNCED document read it over MCP instead: get_context_document for metadata+classification without the transcript, then read_context_document with startMs/endMs for just the span you need."),
+      cmdDoc("context read", "clipy context read <bundle-path|recording.arec> [--wait [--timeout <sec>]]", "Print a local bundle's recording.arec to stdout: plain, unpaged, uncoloured, for an agent to read directly. --wait is for a take still being processed (for example a path the Mac app's talk key just pasted): while the document's Status line says Preparing or another unfinished stage, it re-reads the same file every half second until the status is Complete, Partial or Failed or --timeout seconds pass (default 300), then prints it; on timeout it prints the document as it stands with a note on stderr. A document with no Status line is printed at once. It opens with a self-describing header (source, duration, classification, sufficiency) before the [MM:SS] transcript sections, so the first screen tells you what the document is and where it is blind. For a SYNCED document read it over MCP instead: get_context_document for metadata+classification without the transcript, then read_context_document with startMs/endMs for just the span you need."),
       cmdDoc("upload", "clipy upload <file> [--title t] [--description d] [--type kind] [--expected text] [--access public|restricted|private] [--note '12: text']… [--wait] [--json]", "Upload an existing WebM/MP4/MOV file to the library through the same pipeline as recordings (needs 'ingest'; counts toward the recording allowance). JSON: {ok:true, id, shareUrl, contextUrl, sizeBytes, container, warnings}. With --wait, a failed wait is a `wait_incomplete` warning on a successful result: the recording exists, so never upload again. --expected states what should have happened; agents read it as the recording's Expected result", ["--title", "--description", "--type", "--expected", "--access", "--note", "--wait", "--json"]),
       cmdDoc("update", "clipy update <id> [--title t] [--description d | --clear-description] [--expected text | --clear-expected] [--json]", "Rename a recording, edit its description, or set what should have happened (--expected, shown to agents as Expected result) (recordings:write)", ["--title", "--description", "--clear-description", "--expected", "--clear-expected", "--json"]),
       cmdDoc("share", "clipy share <id> [public|restricted|private] [--json]", "Without a mode: print who can open the link. With one: change it (recordings:write). It never invites or emails anyone"),
@@ -8695,9 +9156,15 @@ function cmdGuide(json: boolean): void {
       cmdDoc("wait", "clipy wait <id> [--for transcript|summary|both] [--timeout sec]", "Block until artifacts are ready"),
       cmdDoc(
         "proof",
-        "clipy proof (--frame <png|jpg|webp>… | --video <webm|mp4>) [--for <recording>] [--caption <text>…] [--hold sec] [--title t] [--type kind] [--expected text] [--note '3: text']… [--wait] [--json]",
-        "Tool-neutral proof upload. --frame may be repeated to turn screenshots produced by any browser, computer-use, simulator, or test tool into one high-quality silent MP4; --caption must be omitted or repeated exactly once per frame and becomes timestamped agent narration. --hold controls each frame's duration (default 3s, 0.25–30; total cap 300s); --width/--height must be even integers from 320–3840 and default to 1280x720. Frame inputs are bounded to 50 MiB each and 250 MiB total. Screenshot stitching needs ffmpeg but does not need Playwright or a browser integration. --video uploads an already-recorded WebM or MP4 without re-encoding and needs no recording dependency. Exactly one source mode is required. --for <recording id|url> links the uploaded proof back to the recording it verifies (validated before upload; the link appears in the owner-only receipt on that recording's watch page and needs a key with both ingest and recordings:read). --json prints {id, shareUrl, contextUrl, sizeBytes, source, verifies?}; proof-video source reports only the detected container and never discloses the local path. Captions and notes are driver-attested narration, not Clipy-verified assertions.",
-        ["--frame", "--caption", "--video", "--for", "--hold", "--width", "--height", "--title", "--description", "--type", "--expected", "--note", "--wait", "--json"],
+        "clipy proof (--frame <png|jpg|webp>… | --video <webm|mp4> | --before <img> --after <img> [--label t]…) [--check <claim> --verdict pass|fail [--observed t]]… [--pr-markdown] [--allow-size-mismatch] [--for <recording>] [--caption <text>…] [--hold sec] [--title t] [--type kind] [--expected text] [--note '3: text']… [--wait] [--json]",
+        "Tool-neutral proof upload. --frame may be repeated to turn screenshots produced by any browser, computer-use, simulator, or test tool into one high-quality silent MP4; --caption must be omitted or repeated exactly once per frame and becomes timestamped agent narration. --hold controls each frame's duration (default 3s, 0.25–30; total cap 300s); --width/--height must be even integers from 320–3840 and default to 1280x720. Frame inputs are bounded to 50 MiB each and 250 MiB total. Screenshot stitching needs ffmpeg but does not need Playwright or a browser integration. --video uploads an already-recorded WebM or MP4 without re-encoding and needs no recording dependency. Exactly one source mode is required. --for <recording id|url> links the uploaded proof back to the recording it verifies (validated before upload; the link appears in the owner-only receipt on that recording's watch page and needs a key with both ingest and recordings:read). --json prints {id, shareUrl, contextUrl, sizeBytes, source, verifies?}; proof-video source reports only the detected container and never discloses the local path. Captions and notes are driver-attested narration, not Clipy-verified assertions. PR evidence: --check \"<claim>\" --verdict pass|fail [--observed \"<literal value>\"] may be repeated; with --frame there is exactly one --check per frame (in order), with --video each claim starts with the second that shows it (\"12: Save is enabled\"). --observed is optional but, when used, appears once per --check. Checks become narration (\"PASS: claim. Observed: value\") and JSON adds summary {total, passed, failed} and checks [{claim, verdict, observed?, atSeconds, url}], url being the watch link with ?t=<seconds> at that frame. --before <img> --after <img> [--label <text>] may be repeated instead of --frame: each pair is shown before then after, every pair must have the same pixel size (refused with both sizes otherwise; --allow-size-mismatch letterboxes them), and without --width/--height the video takes the screenshots' size. JSON adds pairs [{label?, before:{atSeconds, url, width, height}, after:{…}}] and source.kind proof-before-after. Whenever checks or pairs are given (or --pr-markdown), JSON adds markdown: a GitHub-ready block with a pass/fail claim table or a before/after table whose cells link each moment, plus the watch and .arec links. --pr-markdown without --json prints only that Markdown on stdout (status goes to stderr), ready for gh pr comment --body-file -. It is refused with --local. A failed check does not change the exit code.",
+        ["--frame", "--caption", "--video", "--before", "--after", "--label", "--check", "--verdict", "--observed", "--pr-markdown", "--allow-size-mismatch", "--for", "--hold", "--width", "--height", "--title", "--description", "--type", "--expected", "--note", "--wait", "--json"],
+      ),
+      cmdDoc(
+        "meet",
+        "clipy meet join <meeting link> [--name who] [--title t] [--max sec] [--lobby-timeout sec] [--alone-timeout sec] [--platform meet|teams|jitsi] [--profile-dir d] [--out dir] [--no-upload] [--json]",
+        "Linux only. Sends a bot into a Google Meet, Microsoft Teams or Jitsi call as a guest named 'Clipy Notetaker (<--name>)', with its microphone and camera off. Once admitted it posts a recording notice in the meeting chat and records nothing unless that notice lands (it then leaves with endReason consent_failed). It records the call's picture and sound on a private X display with its own PulseAudio server, until the meeting ends, everyone else leaves (--alone-timeout, default 120s), someone types '@clipy stop' in the chat, Ctrl-C, or --max (default 14400s). The MP4 is uploaded through the same pipeline as proof --video (ingest scope) and gets a transcript, summary and key moments. --no-upload keeps the MP4 and meeting.speakers.json in --out (default a temp dir). Google Meet often refuses guests that join from servers (endReason meet_refused): pass --profile-dir with a Chrome profile signed in to Google. Needs Xvfb, PulseAudio, ffmpeg and Google Chrome or Chromium. --json prints {id, shareUrl, contextUrl, sizeBytes, meeting:{platform, botName, endReason, endReasonText, durationMs, participants, speakers:[{name,startMs,endMs}]}}; with --no-upload {file, speakersFile, sizeBytes, meeting}; when nothing was recorded {ok:false, recorded:false, meeting} and exit 1.",
+        ["join", "--name", "--title", "--max", "--lobby-timeout", "--alone-timeout", "--platform", "--profile-dir", "--chrome", "--out", "--no-upload", "--json"],
       ),
       cmdDoc("record", "clipy record --url <url> [--for sec] [--viewports list] [--title t] [--type kind] [--expected text] [--note '12: text']… [--storage-state f] [--cookie 'n=v']… [--local-storage 'k=v']… [--init-script f] [--wait] [--json]", "Headless one-shot capture of a web app; notes become the transcript. Notes are absolute ('12: text') or pass-scoped ('pass2: text' / 'pass2@5: text', anchored to a --viewports pass's real start; a malformed pass note is rejected). --type declares the recording kind (bug_report|feature_request|product_demo|walkthrough_tutorial|feedback_review|discussion_talk|other, plus aliases bug/feature/demo/walkthrough/feedback/discussion) so the AI summary reads it correctly. --expected states what should have happened (not yet applied on mac; use clipy update afterwards). Auth (web capture only, applied before the first navigation so a logged-in SPA's route guard sees it): --storage-state <playwright storageState JSON path>, --cookie 'name=value[; Domain=d; Path=p; Secure; HttpOnly; SameSite=Lax]' (repeatable), --local-storage 'key=value' (repeatable, target origin only), --init-script <js file run before every page load>, --user-data-dir <dir> (launch from a persistent Chromium user-data ROOT with its whole logged-in identity; web only, mutually exclusive with --storage-state; refused if <dir> is a profile subdir — pass the root — or, in direct mode, a live-locked root via SingletonLock/Socket), --profile-directory <name> (with --user-data-dir: pick a NAMED profile like 'Profile 12' from chrome://version; Playwright can't select a profile in place, so Clipy COPIES it into a temp recording root and launches the copy — loudly disclosed, the real profile is never opened or written, and the copy is deleted after upload; no need to quit Chrome, though it warns if Chrome is running since in-use DBs may copy inconsistently). Auth boundary: --storage-state only seeds what the file contains; for cross-origin auth produce it with `npx playwright open --save-storage=auth.json <login-host>`, or use --user-data-dir + --profile-directory to record your real profile, or --source mac-screen --window Chrome. With --source screen (or mac-screen on macOS): records the real screen, via the Clipy Mac app on macOS (--type not yet applied on mac) and with the CLI's own X11 recorder on Linux (silent; needs ffmpeg with x11grab). Auth flags are rejected, since the screen is already logged in; --window '<title|app|id>' records that window by itself (windows on top of it stay out, and it follows the window if it moves, only when --json reports windowCapture \"window\"; \"area\", from a Clipy Mac app older than bridge protocol v3 or on ffmpeg older than 5.1, records whatever is on top, and on Linux covered parts are black without a compositor) and --display <id> records one display (ids from clipy sources). Linux only: --x-display :N picks the X display (default $DISPLAY) and --virtual-display records a private X display sized by --width/--height. --json prints {id, shareUrl, contextUrl, sizeBytes}", ["--for", "--viewports", "--title", "--description", "--type", "--expected", "--note", "--storage-state", "--cookie", "--local-storage", "--init-script", "--user-data-dir", "--profile-directory", "--width", "--height", "--wait", "--source", "--window", "--display", "--x-display", "--virtual-display", "--json"]),
       cmdDoc("session", "clipy session <start|run|stop|abort|status> [--url <url>] [--max sec] [--type kind] [--expected text] [--source web|screen|chrome-for-clipy|chrome-extension] [--window w] [--display d] [--x-display :N] [--virtual-display] [--expose-cdp] [--diagnostics off|errors|all] [--network-detail] [--storage-state f] [--cookie 'n=v']… [--local-storage 'k=v']… [--init-script f] [--json]", "Background recording session; auto-stops + uploads at --max (default 600s, cap 1800s). --type sets the recording kind (see record). --expected states what should have happened, shown to agents as the recording's Expected result (web, chrome-for-clipy and Linux screen sessions; for the others run clipy update afterwards). Web and chrome-for-clipy sessions attach browser evidence read from the browser itself (console output, uncaught errors, failed requests including GraphQL errors, WebSocket activity, environment) as the recording's browser diagnostics: --diagnostics errors (default) keeps warnings/errors and failures, all keeps every message and request, off keeps none; --network-detail also keeps request/response headers and text bodies (cookie and authorization headers never leave the machine; the server redacts the rest by field name and value pattern). With --source screen (mac-screen on macOS), --window records that window by itself (windows on top of it stay out only when --json reports windowCapture \"window\"; \"area\", from a Clipy Mac app older than bridge protocol v3 or on ffmpeg older than 5.1, records whatever is on top, and on Linux covered parts are black without a compositor) and --display records one display; on Linux --x-display :N picks the X display and --virtual-display records a private X display whose name is returned as xDisplay (session run exports it to the command as DISPLAY). --source chrome-extension records ONE TAB through the Clipy extension inside Chrome for Clipy (needs a one-time clipy chrome setup): no daemon, the extension records and uploads; start returns cdpHttpUrl and the recorded tab's url (opened in the background, never focused), --name titles the recording, the tab's sound is left out unless --tab-audio (detected speech would replace the marks as the transcript), mark/chapter (plain or --observed/--verdict, not --assert-*) are kept by the CLI and sent at stop as the transcript, stop waits for the upload and returns the link. --source chrome-for-clipy records ONE TAB (tab video + tab audio, no picker or gesture) inside the persistent Chrome for Clipy instance: the instance is started automatically (sign in once via clipy chrome start and the profile stays signed in), the recorded tab opens at --url, its CDP endpoint is always published as cdpUrl/cdpHttpUrl so drivers attach to the very browser being recorded, and stopping the session leaves Chrome for Clipy running; auth-capture flags and --user-data-dir are rejected for this source. --expose-cdp (web sessions) opens a CDP endpoint (cdpUrl/cdpHttpUrl in the state file + session start/status output) so your own tools can drive the page while it records; OFF by default (any local process could attach), and CLIPY_DISABLE_CDP=1 forces it off. `session run [start flags] -- <command…>` starts a session, runs the command with inherited stdio (env CLIPY_SESSION=1, plus CLIPY_CDP_URL when --expose-cdp, plus CLIPY_TARGET_ID/CLIPY_PAGE_WS_URL for the recorded tab with --source chrome-extension), then GUARANTEES cleanup: exit 0 uploads, any non-zero exit or signal discards (session abort) and propagates the child's code. It is the crash-safe wrapper, so a dead driver never records dead air. Accepts the same auth flags as record (--storage-state/--user-data-dir/--profile-directory/--cookie/--local-storage/--init-script; web only, rejected on --source mac-screen). `session run` exports CLIPY_SESSION_FILE to the child so mark/chapter resolve the session from any cwd. --json is supported on start/stop/status (start returns cdpUrl/cdpHttpUrl)", ["run", "--url", "--max", "--type", "--expected", "--source", "--window", "--display", "--x-display", "--virtual-display", "--tab-audio", "--expose-cdp", "--diagnostics", "--network-detail", "--storage-state", "--user-data-dir", "--profile-directory", "--cookie", "--local-storage", "--init-script", "--json"]),
@@ -8745,7 +9212,7 @@ function cmdGuide(json: boolean): void {
       ),
       cmdDoc(
         "local setup",
-        "clipy local setup [--model-provider openrouter|openai|gemini|groq|ollama|lmstudio|custom|none] [--model-key -] [--model m] [--base-url u] [--transcribe local-english|local-multilingual|openai|groq|deepgram|assemblyai|elevenlabs|gemini|none] [--transcribe-key -] [--json]",
+        "clipy local setup [--model-provider openrouter|openai|gemini|groq|ollama|lmstudio|custom|none] [--model-key -] [--model m] [--base-url u] [--transcribe local-english|local-multilingual|openai|groq|deepgram|assemblyai|elevenlabs|gemini|revai|none] [--transcribe-key -] [--json]",
         "Saves local mode's settings (config file mode 0600; keys are never printed). The model provider reads the transcript to pick spoken references; no provider means rules only. Transcription defaults to the on-device english-fast model. Keys: prefer the CLIPY_MODEL_API_KEY and CLIPY_TRANSCRIBE_API_KEY env vars; `--model-key -` or `--transcribe-key -` reads the key from stdin (one line). A literal key still works but can stay in shell history and the process list, and a note says so. Env vars override the file: CLIPY_MODEL_PROVIDER, CLIPY_MODEL_BASE_URL, CLIPY_MODEL_API_KEY, CLIPY_MODEL, CLIPY_TRANSCRIBE, CLIPY_TRANSCRIBE_API_KEY, CLIPY_TRANSCRIBE_MODEL, CLIPY_TRANSCRIBE_BASE_URL, CLIPY_LOCAL_CONFIG.",
         ["--model-provider", "--model-key", "--model", "--base-url", "--transcribe", "--transcribe-key", "--json"],
       ),
@@ -8770,7 +9237,7 @@ function cmdGuide(json: boolean): void {
       "Read commands accept a bare public id or the full https://clipy.online/video/<id> URL.",
       "login opens a browser to approve this device (loopback redirect to 127.0.0.1); use --key/--paste or a piped key on headless boxes.",
       "proof/record/session/mark/transcript --replace are write commands; they need a key with the 'ingest' permission.",
-      "Tool-neutral proof: use `clipy proof --frame ...` when the agent's existing tool can save screenshots, or `clipy proof --video ...` when it can export WebM/MP4. This never requires installing Playwright, OBU, Browser Use, or another browser driver. Frame mode needs ffmpeg only to encode the supplied images; video mode uploads without re-encoding. Captions/notes are driver-attested narration and must describe literal observed values rather than claim Clipy independently verified them.",
+      "Tool-neutral proof: use `clipy proof --frame ...` when the agent's existing tool can save screenshots, or `clipy proof --video ...` when it can export WebM/MP4. This never requires installing Playwright, OBU, Browser Use, or another browser driver. Frame mode needs ffmpeg only to encode the supplied images; video mode uploads without re-encoding. Captions/notes are driver-attested narration and must describe literal observed values rather than claim Clipy independently verified them. For a pull request, add --check/--verdict per claim (or --before/--after pairs for a UI change) with --pr-markdown and paste the printed Markdown into the PR description or a PR comment.",
       "Headless captures have no audio: --note flags and session marks become the transcript, labeled agent-narration.",
       "--note is absolute ('12: text') or pass-scoped ('pass2: text' / 'pass2@5: text'); pass-scoped notes anchor to the real start of a --viewports pass, so they don't drift when load time shifts the pass boundaries. A malformed pass note (e.g. 'pass2 text' with no colon) is a usage error, not silently demoted.",
       "--type declares what a recording IS (bug_report/feature_request/product_demo/walkthrough_tutorial/feedback_review/discussion_talk/other, plus short aliases) so the AI summary doesn't misread a demo as a bug report. Applied on web today; --source mac-screen support is pending a Clipy app update.",
@@ -8915,6 +9382,14 @@ async function main(): Promise<void> {
       caption: { type: "string", multiple: true },
       video: { type: "string" },
       hold: { type: "string" },
+      // proof PR evidence: claims with verdicts, and before/after pairs.
+      // --verdict, --observed and --after are repeatable for proof; the
+      // single-value commands (mark, diagnostics) read the last one.
+      check: { type: "string", multiple: true },
+      before: { type: "string", multiple: true },
+      label: { type: "string", multiple: true },
+      "pr-markdown": { type: "boolean", default: false },
+      "allow-size-mismatch": { type: "boolean", default: false },
       viewports: { type: "string" },
       max: { type: "string" },
       replace: { type: "string" },
@@ -8933,13 +9408,19 @@ async function main(): Promise<void> {
       display: { type: "string" },
       "x-display": { type: "string" },
       "virtual-display": { type: "boolean", default: false },
+      // meet join
+      platform: { type: "string" },
+      "lobby-timeout": { type: "string" },
+      "alone-timeout": { type: "string" },
+      "profile-dir": { type: "string" },
+      chrome: { type: "string" },
       type: { type: "string" },
       "assert-selector": { type: "string" },
       "assert-text": { type: "string" },
       "assert-url": { type: "string" },
       "fail-mode": { type: "string" },
-      observed: { type: "string" },
-      verdict: { type: "string" },
+      observed: { type: "string", multiple: true },
+      verdict: { type: "string", multiple: true },
       at: { type: "string" },
       ago: { type: "string" },
       "expose-cdp": { type: "boolean", default: false },
@@ -8973,7 +9454,7 @@ async function main(): Promise<void> {
       method: { type: "string" },
       host: { type: "string" },
       bodies: { type: "string" },
-      after: { type: "string" },
+      after: { type: "string", multiple: true },
       types: { type: "string" },
       "from-ms": { type: "string" },
       "to-ms": { type: "string" },
@@ -9030,6 +9511,8 @@ async function main(): Promise<void> {
   }
 
   const json = Boolean(values.json);
+  const stringList = (v: unknown): string[] =>
+    (Array.isArray(v) ? v : v == null ? [] : [v]).map((item) => String(item).trim());
   const num = (v: unknown, dflt: number): number => {
     const n = parseInt(String(v ?? ""), 10);
     return Number.isFinite(n) && n > 0 ? n : dflt;
@@ -9240,9 +9723,9 @@ async function main(): Promise<void> {
         return;
       }
       if (rest[0] === "read") {
-        if (!rest[1]) die("usage: clipy context read <bundle-path>", 2);
+        if (!rest[1]) die("usage: clipy context read <bundle-path|recording.arec> [--wait [--timeout <sec>]]", 2);
         try {
-          cmdContextRead(rest[1]);
+          await cmdContextRead(rest[1], { wait: Boolean(values.wait), timeoutSec: num(values.timeout, 300) });
         } catch (e) {
           die((e as Error).message);
         }
@@ -9357,7 +9840,7 @@ async function main(): Promise<void> {
         host: values.host as string | undefined,
         bodies: values.bodies as string | undefined,
         limit: optInt(values.limit, "--limit"),
-        after: optInt(values.after, "--after"),
+        after: optInt(lastValue(values.after), "--after"),
       });
       return;
     }
@@ -9511,12 +9994,35 @@ async function main(): Promise<void> {
       }
       return;
     }
+    case "meet": {
+      const sub = rest[0];
+      if (sub !== "join" || !rest[1]) {
+        die("usage: clipy meet join <meeting link> [--name <who>] [--title <t>] [--max sec] [--lobby-timeout sec] [--no-upload] [--json]", 2);
+      }
+      await cmdMeetJoin(ctx, {
+        url: rest[1],
+        platform: (values.platform as string | undefined)?.trim() || undefined,
+        owner: (values.name as string | undefined)?.trim() || undefined,
+        title: (values.title as string | undefined)?.trim() || undefined,
+        maxSec: num(values.max, MEETING_MAX_MS / 1000),
+        lobbySec: num(values["lobby-timeout"], MEETING_LOBBY_MS / 1000),
+        aloneSec: num(values["alone-timeout"], MEETING_ALONE_MS / 1000),
+        profileDir: (values["profile-dir"] as string | undefined)?.trim() || undefined,
+        chrome: (values.chrome as string | undefined)?.trim() || undefined,
+        outDir: (values.out as string | undefined)?.trim() || undefined,
+        upload: !values["no-upload"],
+        json,
+      });
+      return;
+    }
     case "proof": {
-      const framePaths = ((values.frame as string[] | undefined) ?? []).map((path) => path.trim());
-      const captions = ((values.caption as string[] | undefined) ?? []).map((caption) => caption.trim());
+      const framePaths = stringList(values.frame);
+      const captions = stringList(values.caption);
+      const beforePaths = stringList(values.before);
+      const afterPaths = stringList(values.after);
       const videoPath =
         (values.video as string | undefined)?.trim() ||
-        (framePaths.length === 0 ? rest[0]?.trim() : undefined);
+        (framePaths.length === 0 && beforePaths.length === 0 && afterPaths.length === 0 ? rest[0]?.trim() : undefined);
       const holdRaw = Number(values.hold ?? 3);
       await cmdProof(ctx, {
         framePaths,
@@ -9536,6 +10042,15 @@ async function main(): Promise<void> {
         json,
         verificationFor: (values.for as string | undefined)?.trim() || undefined,
         ...(values.local ? { local: { out: (values.out as string | undefined)?.trim() || undefined, force: Boolean(values.force) } } : {}),
+        checks: stringList(values.check),
+        verdicts: stringList(values.verdict),
+        observed: stringList(values.observed),
+        beforePaths,
+        afterPaths,
+        labels: stringList(values.label),
+        prMarkdown: Boolean(values["pr-markdown"]),
+        allowSizeMismatch: Boolean(values["allow-size-mismatch"]),
+        sizeFromPairs: values.width == null && values.height == null,
       });
       return;
     }
@@ -9793,8 +10308,8 @@ async function main(): Promise<void> {
       const hasAssert = Boolean(selector || (expectText != null && expectText !== "") || urlGlob);
       // Driver-attested provenance: --observed + --verdict travel together, and a
       // mark carries exactly ONE provenance (Clipy verified it, or the agent did).
-      const observed = values.observed as string | undefined;
-      const verdictRaw = (values.verdict as string | undefined)?.trim().toLowerCase();
+      const observed = lastValue(values.observed);
+      const verdictRaw = lastValue(values.verdict)?.trim().toLowerCase();
       if ((observed == null) !== (verdictRaw == null)) {
         die("--observed and --verdict go together — pass both (the observed values you collected, and your pass/fail verdict)", 2);
       }

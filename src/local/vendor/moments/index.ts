@@ -84,11 +84,27 @@ interface EdgeEvent {
   button?: unknown;
 }
 
+/** Whole units (a press and its release), spread evenly, holding at most `room` events. */
+function sampleUnits(units: number[][], room: number): number[] {
+  const size = (list: number[][]) => list.reduce((n, u) => n + u.length, 0);
+  if (size(units) <= room) return units.flat();
+  let count = Math.min(units.length, room);
+  let chosen = evenly(units.map((_u, k) => k), count).map((k) => units[k]);
+  while (size(chosen) > room && count > 0) {
+    count = Math.max(0, count - Math.ceil((size(chosen) - room) / 2));
+    chosen = evenly(units.map((_u, k) => k), count).map((k) => units[k]);
+  }
+  return chosen.flat();
+}
+
 /**
  * Button, key and annotation events thinned to `budget` without changing
  * what the gesture rules see: every Control and annotation event, and every
- * non-modifier key press during a Control hold (it makes a chord), are kept;
- * other key presses and clicks are dropped only as whole down/up pairs.
+ * non-modifier key press during a Control hold (it makes a chord) with its
+ * release, are kept. Then clicks, which make click and pen-stroke moments,
+ * are kept before other key presses, which only feed the typing summary; both
+ * are dropped only as whole down/up pairs. This is the order the desktop
+ * app's provider thinning uses.
  */
 function thinEdges<T>(events: readonly T[], edges: number[], budget: number): number[] {
   if (edges.length <= budget) return edges;
@@ -96,46 +112,86 @@ function thinEdges<T>(events: readonly T[], edges: number[], budget: number): nu
   const time = (i: number) => (typeof at(i).time_ms === "number" ? (at(i).time_ms as number) : 0);
   const ordered = [...edges].sort((a, b) => time(a) - time(b) || a - b);
   const kept: number[] = [];
-  const units: number[][] = [];
+  // Clicks and keys are sampled separately, clicks first, so a long typing
+  // burst cannot crowd out the clicks that pick frames.
+  const clickUnits: number[][] = [];
+  const keyUnits: number[][] = [];
+  // Presses waiting for their release, oldest first, per key code or button:
+  // the index of the press's unit, or CHORD for a chord press, which is kept
+  // and whose release is kept with it.
+  const CHORD = -1;
   const openKeys = new Map<unknown, number[]>();
   const openButtons = new Map<unknown, number[]>();
-  let held = 0;
+  const heldControls = new Set<number>();
   for (const i of ordered) {
     const e = at(i);
     const code = e.key_code;
     if (e.kind === "annotation") {
       kept.push(i);
-    } else if ((e.kind === "key_down" || e.kind === "key_up") && typeof code === "number" && CONTROL_KEYCODES.has(code)) {
+    } else if (
+      (e.kind === "key_down" || e.kind === "key_up") &&
+      typeof code === "number" &&
+      CONTROL_KEYCODES.has(code)
+    ) {
       kept.push(i);
-      held = e.kind === "key_down" ? held + 1 : 0;
-    } else if (e.kind === "key_down" && held > 0 && typeof code === "number" && !isModifierKeycode(code)) {
+
+      if (e.kind === "key_down") {
+        heldControls.add(code);
+      } else {
+        heldControls.delete(code);
+      }
+    } else if (
+      e.kind === "key_down" &&
+      heldControls.size > 0 &&
+      typeof code === "number" &&
+      !isModifierKeycode(code)
+    ) {
       kept.push(i);
+      if (!openKeys.has(code)) openKeys.set(code, []);
+      // A key has one outstanding press at a time: auto-repeat presses it
+      // again without a release, and only one release follows. A second
+      // entry would outlive that release and be shifted by a later press's
+      // release instead, keeping that release while its press can be dropped.
+      const pending = openKeys.get(code)!;
+      if (pending.length === 0) pending.push(CHORD);
     } else if (e.kind === "key_down" || e.kind === "down") {
-      const open = e.kind === "key_down" ? openKeys : openButtons;
-      const id = e.kind === "key_down" ? code : e.button;
+      const isKey = e.kind === "key_down";
+      const open = isKey ? openKeys : openButtons;
+      const units = isKey ? keyUnits : clickUnits;
+      const id = isKey ? code : e.button;
+      // Auto-repeat has one release. Add repeated key-downs to the existing
+      // press so each hold is sampled as one unit.
+      if (e.kind === "key_down" && typeof code === "number") {
+        const pending = openKeys.get(code)?.[0];
+        if (pending === CHORD) {
+          kept.push(i);
+          continue;
+        }
+        if (pending !== undefined) {
+          units[pending].push(i);
+          continue;
+        }
+      }
       const unit = [i];
       units.push(unit);
       if (!open.has(id)) open.set(id, []);
       open.get(id)!.push(units.length - 1);
     } else {
-      const open = e.kind === "key_up" ? openKeys : openButtons;
-      const id = e.kind === "key_up" ? code : e.button;
+      const isKey = e.kind === "key_up";
+      const open = isKey ? openKeys : openButtons;
+      const units = isKey ? keyUnits : clickUnits;
+      const id = isKey ? code : e.button;
       const pending = open.get(id);
       const unitIndex = pending?.shift();
-      if (unitIndex !== undefined) units[unitIndex].push(i);
+      if (unitIndex === CHORD) kept.push(i);
+      else if (unitIndex !== undefined) units[unitIndex].push(i);
       else units.push([i]);
     }
   }
   if (kept.length >= budget) return evenly(kept, budget);
-  const room = budget - kept.length;
-  const size = (list: number[][]) => list.reduce((n, u) => n + u.length, 0);
-  let count = Math.min(units.length, room);
-  let chosen = evenly(units.map((_u, k) => k), count).map((k) => units[k]);
-  while (size(chosen) > room && count > 0) {
-    count = Math.max(0, count - Math.ceil((size(chosen) - room) / 2));
-    chosen = evenly(units.map((_u, k) => k), count).map((k) => units[k]);
-  }
-  return [...kept, ...chosen.flat()];
+  const clicks = sampleUnits(clickUnits, budget - kept.length);
+  const keys = sampleUnits(keyUnits, budget - kept.length - clicks.length);
+  return [...kept, ...clicks, ...keys];
 }
 
 /**
@@ -164,24 +220,48 @@ export function boundInteractions<T>(events: readonly T[], limit = MAX_PLANNER_I
   return events.filter((_e, i) => keep.has(i));
 }
 
+/** The planner's limit on one transcript segment's text, in UTF-16 code units. */
+const MAX_PLANNER_SEGMENT_TEXT = 10_000;
+
+/**
+ * A segment whose text is over the limit, cut to fit without splitting a
+ * surrogate pair, as the desktop app does. (A provider that returns no
+ * timestamps gives one segment for a whole piece of audio.) Anything else
+ * comes back unchanged, for validation to judge.
+ */
+function clipSegment<T>(segment: T): T {
+  const text = (segment as { text?: unknown } | null | undefined)?.text;
+  if (typeof text !== "string" || text.length <= MAX_PLANNER_SEGMENT_TEXT) return segment;
+  const last = text.charCodeAt(MAX_PLANNER_SEGMENT_TEXT - 1);
+  const splitsPair = last >= 0xd800 && last <= 0xdbff;
+  const end = splitsPair ? MAX_PLANNER_SEGMENT_TEXT - 1 : MAX_PLANNER_SEGMENT_TEXT;
+  return { ...(segment as object), text: text.slice(0, end) } as T;
+}
+
 export async function planMoments(input: LocalMomentInput, options: PlanOptions = {}): Promise<PlanResult> {
-  const raw = input as { interactions?: unknown };
-  const bounded =
-    Array.isArray(raw.interactions) && raw.interactions.length > MAX_PLANNER_INTERACTIONS
-      ? { ...input, interactions: boundInteractions(input.interactions) }
-      : input;
+  const signal = options.signal ?? new AbortController().signal;
+  signal.throwIfAborted();
+  const raw = input as { interactions?: unknown; transcript?: unknown };
+  let bounded = input;
+  if (Array.isArray(raw.interactions) && raw.interactions.length > MAX_PLANNER_INTERACTIONS) {
+    bounded = { ...bounded, interactions: boundInteractions(input.interactions) };
+  }
+  if (Array.isArray(raw.transcript)) {
+    bounded = { ...bounded, transcript: input.transcript.map(clipSegment) };
+  }
   const parsed = localMomentInput.parse(bounded);
   const provider = options.provider ?? null;
-  const signal = options.signal ?? new AbortController().signal;
   try {
     // Scoped to this call, so concurrent calls with different providers are safe.
     const { result: plan, modelAnswers } = await runWithModelProvider(provider, () => planLocalMoments(parsed, signal));
+    signal.throwIfAborted();
     // "rules+model" only when a model's answer went into the plan: with an
     // empty transcript the model is never asked, whatever is configured.
     return { plan, planner: modelAnswers > 0 ? "rules+model" : "rules" };
   } catch (error) {
     if (!provider || options.onModelFailure !== "rules" || signal.aborted) throw error;
     const { result: plan } = await runWithModelProvider(null, () => planLocalMoments(parsed, signal));
+    signal.throwIfAborted();
     return { plan, planner: "rules", modelFallback: String(describePlannerError(error).kind ?? "error") };
   }
 }

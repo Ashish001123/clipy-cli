@@ -25,6 +25,7 @@ import {
   retryNotice,
   sleep,
 } from "./retry.js";
+import { cookieArgs } from "./ytdlp.js";
 
 /** A 720p video-only rendition of a long talk still runs to hundreds of MB;
  *  past this we are no longer "borrowing" the file. */
@@ -118,6 +119,7 @@ function attemptDownload(
       [
         "--ignore-config",
         "--no-playlist",
+        ...cookieArgs(),
         "--no-part",
         "--no-progress",
         ...BASELINE_DOWNLOAD_ARGS,

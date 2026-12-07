@@ -448,14 +448,16 @@ describe("Clipy Local through its agent bridge (--source mac-screen --local)", (
   it("without Clipy Local running, says so and never asks the official app", async () => {
     rmSync(localFile, { force: true });
     const r = await runCli(["record", "--local", "--source", "mac-screen", "--for", "1"], { env: { CLIPY_BRIDGE_FILE: officialFile } });
-    if (process.platform === "darwin") {
+    // The desktop app runs on macOS and Windows; elsewhere the CLI refuses
+    // the source before looking for any app.
+    if (process.platform === "darwin" || process.platform === "win32") {
       assert.equal(r.code, 1, r.stdout + r.stderr);
       assert.match(r.stderr, /Clipy Local is not running/);
       assert.match(r.stderr, /Open Clipy Local/);
       assert.match(r.stderr, /cannot keep a recording on this computer/, "an official app without local takes is never used");
     } else {
       assert.equal(r.code, 2, r.stdout + r.stderr);
-      assert.match(r.stderr, /Clipy Local, which runs on macOS/);
+      assert.match(r.stderr, /Clipy desktop app, which runs on macOS and Windows/);
     }
     assert.deepEqual(official.requests, []);
     assertNoNetwork();

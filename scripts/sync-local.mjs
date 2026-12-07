@@ -50,7 +50,9 @@ function walk(dir, out = []) {
   for (const name of readdirSync(dir)) {
     const full = join(dir, name);
     if (statSync(full).isDirectory()) walk(full, out);
-    else if (name.endsWith(".ts") && !name.endsWith(".d.ts")) out.push(full);
+    // .mjs: worker entry points a package loads by URL (transcribe's tar.mjs);
+    // tsconfig.json emits them beside the compiled .js.
+    else if ((name.endsWith(".ts") && !name.endsWith(".d.ts")) || name.endsWith(".mjs")) out.push(full);
   }
   return out;
 }

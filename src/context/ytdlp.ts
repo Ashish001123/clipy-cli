@@ -13,6 +13,7 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import { MAX_ATTEMPTS, RETRY_BACKOFF_MS, classifyFailure, isRetriable, retryNotice, sleep } from "./retry.js";
+import { ImportError } from "./errors.js";
 import { pipeline } from "node:stream/promises";
 import { createWriteStream } from "node:fs";
 
@@ -180,6 +181,56 @@ async function refreshManagedBinary(bin: string, notify: (msg: string) => void):
   }
 }
 
+/**
+ * Browsers yt-dlp can read a YouTube session from. Listed so the env var can
+ * never smuggle an extra yt-dlp flag in: the value becomes one argv entry, and
+ * it must name a known browser (optionally `:profile`).
+ */
+const COOKIE_BROWSERS = new Set([
+  "brave",
+  "chrome",
+  "chromium",
+  "edge",
+  "firefox",
+  "opera",
+  "safari",
+  "vivaldi",
+  "whale",
+]);
+
+export const COOKIES_ENV = "CLIPY_YTDLP_COOKIES_FROM_BROWSER";
+
+/**
+ * Opt-in: `CLIPY_YTDLP_COOKIES_FROM_BROWSER=chrome` lets yt-dlp use the
+ * browser's YouTube session on this machine when YouTube asks it to sign in.
+ * yt-dlp reads the cookies locally; nothing is sent to Clipy. Unset, or an
+ * unknown browser, adds nothing.
+ */
+export function cookieArgs(env: NodeJS.ProcessEnv = process.env): string[] {
+  const raw = env[COOKIES_ENV]?.trim();
+  if (!raw) return [];
+  const browser = raw.split(":")[0].toLowerCase();
+  if (!COOKIE_BROWSERS.has(browser)) return [];
+  if (/\s/.test(raw) || raw.startsWith("-")) return [];
+  return ["--cookies-from-browser", raw];
+}
+
+/** YouTube's "Sign in to confirm you're not a bot" wall, as yt-dlp reports it. */
+export function isSignInWall(stderr: string): boolean {
+  return /confirm you.{0,3}re not a bot|sign in to confirm/i.test(stderr);
+}
+
+export function signInWallError(lastLine: string): ImportError {
+  const hasCookies = cookieArgs().length > 0;
+  return new ImportError(
+    "youtube_sign_in_required",
+    `YouTube asked this machine to sign in before it would share the video's captions: ${lastLine}`,
+    hasCookies
+      ? `YouTube still refused with ${COOKIES_ENV} set. Sign in to YouTube in that browser, close it, and re-run; or run the import from another network.`
+      : `This happens most on cloud servers, VPNs and CI. Run the same command on your own computer, or let yt-dlp use your browser's YouTube session on this machine (read locally, nothing is sent to Clipy): ${COOKIES_ENV}=chrome clipy context import <url>`,
+  );
+}
+
 export async function resolveYtDlp(notify: (msg: string) => void): Promise<string> {
   if (cached) return cached;
   const managed = managedPath();
@@ -215,8 +266,10 @@ function langKeys(v: unknown): string[] {
 
 /** yt-dlp -J on a single video. Only whitelisted fields survive. */
 export async function fetchVideoMeta(bin: string, url: string): Promise<YoutubeMeta> {
-  const res = await run(bin, ["--ignore-config", "--no-playlist", "-J", "--skip-download", url], 90_000);
+  const res = await run(bin, ["--ignore-config", "--no-playlist", ...cookieArgs(), "-J", "--skip-download", url], 90_000);
   if (res.code !== 0) {
+    const lastLine = res.stderr.trim().split("\n").pop() ?? `exit ${res.code}`;
+    if (isSignInWall(res.stderr)) throw signInWallError(lastLine);
     throw new Error(`yt-dlp could not read that video: ${res.stderr.trim().split("\n").pop() ?? `exit ${res.code}`}`);
   }
   let parsed: unknown;
@@ -477,6 +530,7 @@ export async function fetchCaptions(
             [
               "--ignore-config",
               "--no-playlist",
+              ...cookieArgs(),
               "--skip-download",
               attempt.flag,
               "--sub-langs",

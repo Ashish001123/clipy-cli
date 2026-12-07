@@ -17,9 +17,10 @@ people and their AI tools can both act on what was recorded. This package is its
 The canonical agent operating contract is
 [clipy.online/agents.md](https://clipy.online/agents.md).
 
-The read commands are **read-only** with any key. The write commands —
-[`proof`](#proof-from-any-agent-tool), [`record`](#record), the `session`/`mark`
-flow, and `transcript --replace` — create recordings or replace a transcript,
+The read commands are **read-only** with any key. The write commands
+([`proof`](#proof-from-any-agent-tool), [`record`](#record), the `session`/`mark`
+flow, [`meet join`](#meetings-send-a-bot-to-record-a-call-linux) and
+`transcript --replace`) create recordings or replace a transcript,
 and work only with an `ingest`-scoped key. With [`--local`](#local-mode-no-account-nothing-uploaded---local),
 `record`, `session`, `proof` and `context import` need no account at all: they
 build the recording on your machine and upload nothing.
@@ -286,6 +287,64 @@ WebM or MP4 and does not require Playwright, Browser Use, Open Browser Use, or
 any other browser automation dependency. Captions and notes become timestamped
 agent narration; they are attestations from the driving agent, not claims
 independently verified by Clipy.
+
+### Pass/fail proof for a pull request
+
+Give each claim about the change a `--check` and your `--verdict`, one per
+frame, and `--pr-markdown` prints a table ready to paste into the PR:
+
+```bash
+clipy proof \
+  --frame /tmp/01.png --check "Save is disabled before any edit" --verdict pass \
+    --observed "button[Save] disabled=true" \
+  --frame /tmp/02.png --check "Asia/Kolkata persists after reload" --verdict fail \
+    --observed "select shows UTC; console: 400 on PATCH /api/settings" \
+  --title "Settings time-zone fix" --pr-markdown | gh pr comment 123 --body-file -
+```
+
+```markdown
+### Verification: Settings time-zone fix
+
+**1 of 2 checks passed, 1 failed.**
+
+| # | Claim | Result | Observed | Evidence |
+|---|---|---|---|---|
+| 1 | Save is disabled before any edit | **PASS** | button[Save] disabled=true | [0:01.5](https://clipy.online/video/abc123def456?t=1.5) |
+| 2 | Asia/Kolkata persists after reload | **FAIL** | select shows UTC; console: 400 on PATCH /api/settings | [0:04.5](https://clipy.online/video/abc123def456?t=4.5) |
+
+Watch the proof: https://clipy.online/video/abc123def456
+Agent context (AREC): https://clipy.online/video/abc123def456.arec
+```
+
+Each evidence link opens the recording at the middle of that claim's frame.
+`--observed` is optional (one per `--check` when used). With `--video`, start
+each claim with the second that shows it: `--check "12: Export downloads
+report.csv" --verdict pass`. Checks also become narration in the recording
+(`PASS: claim. Observed: value`). A failed check does not change the exit code.
+
+### Before and after a UI change
+
+Capture the same page and state before and after the change at the same
+viewport size, then pair the screenshots:
+
+```bash
+clipy proof \
+  --before /tmp/header-before.png --after /tmp/header-after.png --label "Header, desktop" \
+  --before /tmp/menu-before.png --after /tmp/menu-after.png --label "Mobile menu" \
+  --title "Header redesign" --pr-markdown
+```
+
+The frames play in order (before, after, next pair) and the Markdown is a
+`View | Before | After | Size` table whose cells link each screenshot's moment.
+Every pair must have the same pixel size; a pair that differs is refused with
+both sizes named (`--allow-size-mismatch` letterboxes them anyway). Without
+`--width`/`--height` the video takes the screenshots' size, so nothing is scaled
+down to 1280x720.
+
+With `--json`, both modes add a `markdown` field, plus `summary` and `checks`
+(each with `atSeconds` and its `?t=` `url`) or `pairs` (each side with
+`atSeconds`, `url`, `width` and `height`). `--pr-markdown` without `--json`
+prints only the Markdown on stdout; the status line goes to stderr.
 
 ## Re-check a recorded workflow
 
@@ -800,6 +859,49 @@ only let an app read the real screen through the desktop's own consent dialog, s
 or `--x-display`. On Windows, agents record the real screen through the Clipy
 Windows app, the same way as on a Mac: keep the app running and use
 `--source mac-screen` (`--source screen` does not drive the Windows app).
+
+## Meetings: send a bot to record a call (Linux)
+
+`clipy meet join` sends a bot into a Google Meet, Microsoft Teams or Jitsi call
+as a guest, records it, and uploads it as a Clipy recording with a transcript,
+summary and key moments, like any other.
+
+```bash
+clipy meet join https://meet.google.com/abc-defg-hij --name "Shubh" --title "Weekly sync"
+```
+
+- The bot joins as **Clipy Notetaker (Shubh)** with its microphone and camera off.
+- Once let in, it posts one line in the meeting chat: *Hi, I'm Clipy Notetaker,
+  recording this meeting for Shubh. Type "@clipy stop" and I'll leave.* It
+  records nothing until that line is posted, and leaves without recording if
+  it cannot post it (for example when chat is off for guests).
+- It stops when the meeting ends, when everyone else has left
+  (`--alone-timeout`, default 120 s), when someone types `@clipy stop` in the
+  chat, on Ctrl-C, or at `--max` (default 4 hours). `--lobby-timeout` (default
+  600 s) is how long it waits to be let in.
+- It records on a private X display with its own PulseAudio server, so your
+  screen, cursor and speakers are untouched.
+- `--no-upload` keeps `meeting.mp4` and `meeting.speakers.json` (who was
+  speaking, when, from the meeting's own speaking indicator) in `--out`.
+- `--json` prints `{id, shareUrl, contextUrl, sizeBytes, meeting}`, where
+  `meeting` has `platform`, `endReason`, `durationMs`, `participants` and
+  `speakers`. When nothing was recorded it prints `{ok: false, recorded: false,
+  meeting}` and exits 1; with `--out`, `last-screen.png` shows what the bot saw.
+
+Setup:
+
+- **Where it runs:** a Linux machine or server with Xvfb, PulseAudio, ffmpeg
+  and Google Chrome or Chromium
+  (`sudo apt install xvfb pulseaudio pulseaudio-utils ffmpeg`).
+- **Google Meet:** for the smoothest join, run it with `--profile-dir` pointing
+  at a Chrome profile you have signed in to Google, or have the host allow
+  guests in the meeting settings.
+- **Microsoft Teams:** the organizer's meeting options must let anonymous
+  guests join.
+- **Jitsi:** the bot joins once a host has started the room. For a
+  self-hosted Jitsi, add `--platform jitsi`.
+- **If the MP4 cannot be finished** (for example a full disk), the full raw
+  recording is kept as `meeting.mkv` in `--out` and its path is printed.
 
 ## Local mode: no account, nothing uploaded (`--local`)
 

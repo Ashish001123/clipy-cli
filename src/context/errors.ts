@@ -20,6 +20,8 @@ export type ImportErrorCode =
   | "no_video_stream"
   | "ytdlp_missing"
   | "ytdlp_download_403"
+  /** YouTube's "confirm you're not a bot" wall: common on cloud servers, VPNs and CI. */
+  | "youtube_sign_in_required"
   | "ffmpeg_missing"
   | "auth_required"
   | "wrong_scope"
