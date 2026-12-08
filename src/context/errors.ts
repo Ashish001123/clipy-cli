@@ -37,6 +37,8 @@ export type ImportErrorCode =
   | "transcript_unreadable"
   | "source_unreadable"
   | "content_conflict"
+  /** A flag value the import cannot use, e.g. --frame-at past the end of the video. */
+  | "invalid_option"
   | "unknown";
 
 export interface ImportWarning {

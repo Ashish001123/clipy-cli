@@ -156,8 +156,9 @@ const OK_VIDEO = {
   video_properties: { duration: 178, width: 1664, height: 1080 },
 };
 
+// Bundles are named after the video now, so find them by their manifest.
 function bundleFilesFor() {
-  return readdirSync(dir).filter((f) => f.startsWith("clipy-context-"));
+  return readdirSync(dir).filter((f) => !f.startsWith(".") && existsSync(join(dir, f, "manifest.json")));
 }
 
 // ---------------------------------------------------------------------------

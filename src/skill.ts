@@ -15,7 +15,7 @@ description: Read and create Clipy screen recordings, turn screenshots or tool-n
 
 # Clipy — recordings you can read AND make
 
-Written for @clipy/cli + @clipy/mcp 0.22.1 (the two versions move in lockstep). If
+Written for @clipy/cli + @clipy/mcp 0.24.0 (the two versions move in lockstep). If
 \`clipy --version\` reports older, upgrade first: \`npm i -g @clipy/cli@latest\`.
 
 Clipy (clipy.online) is the screen recorder built to be agent-readable. Every
@@ -171,7 +171,20 @@ local-only run (no \`--sync\`) is honestly transcript-only and claims nothing.
 
 - \`--no-frames\` — sync and take the verdict, but never download media (good on a
   metered connection, or when you only want the words).
+- \`--frame-at 1:30,4:05\`: also cut frames at times you choose (seconds or clock
+  times), with or without \`--sync\`. Use it when the user names a moment, or when
+  the transcript refers to something on screen the classifier did not pick.
 - \`--title\`, \`--tag\` (repeatable), \`--folder\`, \`--language\`, \`--output <dir>\`.
+
+The bundle folder is named after the video. Always open the path the JSON gives you
+(\`contextPath\`), never a guessed one.
+
+A YouTube PLAYLIST link (\`/playlist?list=…\`, or a watch link with \`&list=\` plus
+\`--playlist\`) imports every video in order into \`<playlist title>/NN - <title>/\`,
+with \`index.md\` and \`index.json\` listing them. Read \`index.md\` first to see the
+whole course, then open single videos. One video failing does not stop the rest;
+re-running the same command resumes and skips finished videos. \`--limit <n>\`
+imports only the first n.
 
 Read it back with \`clipy context read <bundle-path>\` locally. Synced documents
 become private Clipy memory you can come back to later — via the context-document

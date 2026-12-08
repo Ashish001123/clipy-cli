@@ -39,7 +39,8 @@ import {
   type UploadFrame,
 } from "../context-core/index.js";
 import { describeCaptions, fetchCaptions, fetchVideoMeta, resolveYtDlp } from "./ytdlp.js";
-import { canonicalYoutubeUrl, isYoutubeHost, parseYoutubeId } from "./youtubeUrl.js";
+import { canonicalYoutubeUrl, isPlaylistOnlyUrl, isYoutubeHost, parseYoutubeId, parseYoutubePlaylistId } from "./youtubeUrl.js";
+import { chooseBundleDir } from "./bundleName.js";
 import {
   LoomError,
   canonicalLoomUrl,
@@ -56,6 +57,7 @@ function webOriginFromApiUrl(apiUrl: string): string {
   return apiUrl.replace(/\/+$/, "");
 }
 import { ImportError, type ImportWarning } from "./errors.js";
+import { shellArg } from "./shellArg.js";
 import { looksLikeStaleBinary } from "./retry.js";
 import { probeVideo } from "./probe.js";
 import { extractFrames, type ExtractedFrame } from "./frames.js";
@@ -74,6 +76,16 @@ export interface ImportOptions {
   sync: boolean;
   /** false = --no-frames: sync, take the verdict, but never download media. */
   frames: boolean;
+  /** --frame-at: moments the user wants a frame of, on top of the server's. */
+  frameAtMs: number[];
+  /** --playlist: a watch link that also carries &list= imports the whole list. */
+  playlist: boolean;
+  /** --limit: import at most this many playlist videos. */
+  limit?: number;
+  /** --force: re-import playlist videos an earlier run already imported. */
+  force: boolean;
+  /** Internal: the folder name to use for a NEW bundle (a playlist's "03 - Title"). */
+  bundleName?: string;
   json: boolean;
 }
 
@@ -101,8 +113,8 @@ function classifyInput(raw: string): Input {
       if (!videoId) {
         throw new ImportError(
           "invalid_url",
-          `could not find a video id in "${raw}". Channel, playlist and search URLs are not supported.`,
-          `Pass a single-video URL, e.g. clipy context import "https://www.youtube.com/watch?v=<id>" (youtu.be/<id> and /shorts/<id> also work).`,
+          `could not find a video id in "${raw}". Channel and search URLs are not supported.`,
+          `Pass a single-video URL, e.g. clipy context import "https://www.youtube.com/watch?v=<id>" (youtu.be/<id> and /shorts/<id> also work), or a playlist: clipy context import "https://www.youtube.com/playlist?list=<id>"`,
         );
       }
       // Everything downstream uses the canonical URL — never the raw input.
@@ -230,6 +242,8 @@ interface Compiled {
   /** Stable across runs and machines; the sync idempotency key is derived from it. */
   fingerprint: string;
   media: MediaRef;
+  /** YYYY-MM-DD, when the provider reports it (YouTube). */
+  uploadDate?: string;
 }
 
 function notify(message: string): void {
@@ -251,14 +265,18 @@ function fmtClock(ms: number): string {
  * flags they used ten minutes ago.
  */
 function rerunCommand(target: string, opts: ImportOptions): string {
-  const quote = (v: string) => (/[\s"']/.test(v) ? JSON.stringify(v) : v);
+  const quote = shellArg;
   const parts = ["clipy", "context", "import", quote(target)];
   if (opts.transcriptPath) parts.push("--transcript", quote(opts.transcriptPath));
   if (opts.outputDir) parts.push("--output", quote(opts.outputDir));
   if (opts.language) parts.push("--language", quote(opts.language));
   if (opts.folder) parts.push("--folder", quote(opts.folder));
   for (const tag of opts.tags) parts.push("--tag", quote(tag));
-  parts.push("--sync");
+  if (opts.frameAtMs.length > 0) parts.push("--frame-at", opts.frameAtMs.map((t) => fmtClock(t)).join(","));
+  // Keep the run's mode: a local-only import must not be told to upload.
+  // Never carry --no-frames: every caller prints this to fill in missing
+  // frames, and the opt-out would skip them again on every retry.
+  if (opts.sync) parts.push("--sync");
   return parts.join(" ");
 }
 
@@ -306,6 +324,7 @@ async function compileYoutube(url: string, videoId: string, opts: ImportOptions)
       transcript,
       fingerprint: `youtube:${id}`,
       media: { kind: "youtube", url, ytDlpBin: bin, durationMs: meta.durationMs },
+      ...(meta.uploadDate ? { uploadDate: meta.uploadDate } : {}),
       opts,
     });
   }
@@ -366,6 +385,7 @@ async function compileYoutube(url: string, videoId: string, opts: ImportOptions)
     transcript,
     fingerprint: `youtube:${id}`,
     media: { kind: "youtube", url, ytDlpBin: bin, durationMs: meta.durationMs },
+    ...(meta.uploadDate ? { uploadDate: meta.uploadDate } : {}),
     opts,
   });
 }
@@ -467,7 +487,7 @@ async function compileLoom(url: string, videoId: string, opts: ImportOptions): P
     throw new ImportError(
       "no_captions",
       `this Loom video has no transcript. Loom records one for most videos but not all, and it cannot be requested after the fact.`,
-      `Supply your own: clipy context import ${JSON.stringify(url)} --transcript <file.vtt|file.srt|transcript.json>`,
+      `Supply your own: clipy context import ${shellArg(url)} --transcript <file.vtt|file.srt|transcript.json>`,
     );
   }
 
@@ -480,7 +500,7 @@ async function compileLoom(url: string, videoId: string, opts: ImportOptions): P
     throw new ImportError(
       "no_captions",
       `Loom returned a transcript for this video but it contained no readable speech.`,
-      `Supply your own: clipy context import ${JSON.stringify(url)} --transcript <file.vtt|file.srt|transcript.json>`,
+      `Supply your own: clipy context import ${shellArg(url)} --transcript <file.vtt|file.srt|transcript.json>`,
     );
   }
 
@@ -503,7 +523,7 @@ async function compileLocal(path: string, opts: ImportOptions): Promise<Compiled
     throw new ImportError(
       "no_captions",
       "local files need a transcript — Clipy cannot transcribe them yet.",
-      `Re-run with a caption file: clipy context import ${JSON.stringify(path)} --transcript <file.vtt|file.srt|transcript.json>`,
+      `Re-run with a caption file: clipy context import ${shellArg(path)} --transcript <file.vtt|file.srt|transcript.json>`,
     );
   }
   notify(`Probing ${basename(path)} with ffprobe…`);
@@ -555,6 +575,7 @@ function finish(input: {
   transcript: NormalizedTranscript;
   fingerprint: string;
   media: MediaRef;
+  uploadDate?: string;
   opts: ImportOptions;
 }): Compiled {
   const sufficiency = classifyTranscript(input.transcript);
@@ -575,6 +596,7 @@ function finish(input: {
     markdown: renderArecMarkdown(manifest, input.transcript),
     fingerprint: input.fingerprint,
     media: input.media,
+    ...(input.uploadDate ? { uploadDate: input.uploadDate } : {}),
   };
 }
 
@@ -585,14 +607,14 @@ function finish(input: {
  */
 function withVisualEvidence(
   compiled: Compiled,
-  classification: ServerClassification,
+  classification: ServerClassification | null,
   frames: ManifestFrame[],
   completeness?: ArecCompleteness,
 ): Compiled {
   const manifest: ArecManifest = {
     ...compiled.manifest,
     profile: frames.length > 0 ? "visual" : compiled.manifest.profile,
-    serverClassification: classification,
+    ...(classification ? { serverClassification: classification } : {}),
     ...(frames.length > 0 ? { frames } : {}),
     ...(completeness ? { completeness } : {}),
   };
@@ -626,9 +648,15 @@ function writeBundle(
   dir: string,
   compiled: Compiled,
   frames: ExtractedFrame[] = [],
+  preferredName?: string,
 ): { path: string; rewritten: boolean } {
   mkdirSync(dir, { recursive: true });
-  const bundlePath = join(dir, `clipy-context-${slugHash(compiled.fingerprint)}`);
+  const bundlePath = chooseBundleDir(dir, {
+    title: compiled.manifest.title,
+    source: compiled.manifest.source,
+    fingerprint: compiled.fingerprint,
+    ...(preferredName ? { preferredName } : {}),
+  });
 
   const contents: Record<string, string> = {
     [AREC_CANONICAL_FILENAME]: compiled.markdown,
@@ -949,7 +977,56 @@ async function collectFrames(
   }
 }
 
-export async function cmdContextImport(target: string, opts: ImportOptions): Promise<void> {
+/** Two frames this close together show the same thing; keep the earlier one. */
+const SAME_FRAME_WINDOW_MS = 1_000;
+/** The same ceiling the server's own verdict is held to. */
+const MAX_FRAMES = 60;
+
+function mergeFrameTimes(...lists: number[][]): number[] {
+  const sorted = lists.flat().filter((t) => Number.isFinite(t) && t >= 0).sort((a, b) => a - b);
+  const out: number[] = [];
+  for (const t of sorted) {
+    if (out.length === 0 || t - out[out.length - 1] >= SAME_FRAME_WINDOW_MS) out.push(t);
+  }
+  return out.slice(0, MAX_FRAMES);
+}
+
+/** MAX_FRAMES_PER_DOCUMENT on the server: a larger upload is refused whole. */
+const SYNCED_FRAME_LIMIT = 12;
+
+/**
+ * The frames a synced import cuts: every --frame-at time the user named, then
+ * the server's picks in the server's order, up to the document limit. The
+ * user's explicit choices win; a server pick within a second of one is the
+ * same frame.
+ */
+function selectSyncedFrames(serverTimes: number[], userTimes: number[]): number[] {
+  const picked = mergeFrameTimes(userTimes).slice(0, SYNCED_FRAME_LIMIT);
+  for (const t of serverTimes) {
+    if (picked.length >= SYNCED_FRAME_LIMIT) break;
+    if (picked.some((p) => Math.abs(p - t) < SAME_FRAME_WINDOW_MS)) continue;
+    picked.push(t);
+  }
+  return picked.sort((a, b) => a - b);
+}
+
+/** Everything one video's import produced, before anything is printed. */
+export interface SingleImport {
+  compiled: Compiled;
+  bundlePath: string;
+  rewritten: boolean;
+  synced: SyncResult | null;
+  uploadedFrames: ExtractedFrame[];
+  frameUpload: { added: number; total: number } | null;
+  /** Things that went wrong WITHOUT costing the user the import. */
+  warnings: ImportWarning[];
+}
+
+/**
+ * Imports one video and returns the outcome. Prints progress to stderr only;
+ * stdout belongs to the caller, so a playlist can print one summary for many.
+ */
+export async function importSingle(target: string, opts: ImportOptions): Promise<SingleImport> {
   const input = classifyInput(target);
   if (input.kind === "url") {
     throw new ImportError(
@@ -966,16 +1043,34 @@ export async function cmdContextImport(target: string, opts: ImportOptions): Pro
         ? await compileLoom(input.url, input.videoId, opts)
         : await compileLocal(input.path, opts);
 
-  const outputDir = resolve(opts.outputDir ?? process.cwd());
-  let { path: bundlePath, rewritten } = writeBundle(outputDir, compiled);
+  // --frame-at is checked against the real duration before anything is written,
+  // so a typo costs nothing and never leaves a half-finished bundle.
+  const durationMs = compiled.manifest.durationMs;
+  const outOfRange = durationMs > 0 ? opts.frameAtMs.filter((t) => t > durationMs) : [];
+  if (outOfRange.length > 0) {
+    throw new ImportError(
+      "invalid_option",
+      `--frame-at ${outOfRange.map(fmtClock).join(", ")} is past the end of this video (${fmtClock(durationMs)}).`,
+      `Pick times inside the video, e.g. --frame-at ${fmtClock(Math.floor(durationMs / 2))}`,
+    );
+  }
+  const userFrameTimes = mergeFrameTimes(opts.frameAtMs);
+  if (opts.sync && userFrameTimes.length > SYNCED_FRAME_LIMIT) {
+    throw new ImportError(
+      "invalid_option",
+      `--frame-at names ${userFrameTimes.length} frames, but a synced document holds at most ${SYNCED_FRAME_LIMIT}.`,
+      `Pick ${SYNCED_FRAME_LIMIT} or fewer times, or drop --sync to cut them all into the local bundle.`,
+    );
+  }
 
-  const report = compiled.manifest.sufficiency;
+  const outputDir = resolve(opts.outputDir ?? process.cwd());
+  let { path: bundlePath, rewritten } = writeBundle(outputDir, compiled, [], opts.bundleName);
+
   let synced: SyncResult | null = null;
   let uploadedFrames: ExtractedFrame[] = [];
   let frameUpload: { added: number; total: number } | null = null;
-  // Everything that went wrong WITHOUT costing the user the import. These ride
-  // out on a successful (exit 0) result — an agent must not read a missing
-  // frame as a failed import.
+  // These ride out on a successful (exit 0) result: an agent must not read a
+  // missing frame as a failed import.
   const warnings: ImportWarning[] = [];
 
   /**
@@ -986,12 +1081,16 @@ export async function cmdContextImport(target: string, opts: ImportOptions): Pro
    */
   const completenessOf = (
     classification: ServerClassification,
-    /** Frames that reached the DOCUMENT — not merely the local bundle. A failed
-     *  upload leaves the images on disk but the document still can't show them. */
-    attachedFrames = 0,
+    /** Frames the server asked for that reached the DOCUMENT, not merely the
+     *  local bundle. A failed upload leaves the images on disk but the
+     *  document still can't show them. */
+    attachedServerFrames = 0,
+    /** Server picks this run meant to cut: fewer than the server asked for
+     *  when --frame-at times took their place under the document limit. */
+    plannedServerFrames = classification.frameTimestampsMs.length,
   ): ArecCompleteness => {
-    const planned = classification.needsVisual ? classification.frameTimestampsMs.length : 0;
-    const missing = Math.max(0, planned - attachedFrames);
+    const planned = classification.needsVisual ? plannedServerFrames : 0;
+    const missing = Math.max(0, planned - attachedServerFrames);
     if (missing === 0) return { status: "complete" };
     const cause = warnings[0];
     return {
@@ -1000,6 +1099,99 @@ export async function cmdContextImport(target: string, opts: ImportOptions): Pro
       ...(cause ? { reasonCode: cause.code, reason: cause.error } : {}),
       rerunCommand: rerunCommand(target, opts),
     };
+  };
+
+  /**
+   * Phase 2 for any set of timestamps (the server's, the user's, or both):
+   * get the media, cut the frames, upload them when there is a document, and
+   * rewrite the local bundle around them. Every failure is a warning.
+   */
+  const attachFrames = async (
+    timestampsMs: number[],
+    classification: ServerClassification | null,
+    serverTimes: number[],
+  ): Promise<void> => {
+    const { frames, workDir, failure } = await collectFrames(compiled, timestampsMs, opts);
+    if (failure) {
+      // A Loom import reaches yt-dlp for the first time HERE, so "could not
+      // install yt-dlp" is a failure mode this branch can see, with its own fix.
+      const missingYtDlp = /could not install yt-dlp/i.test(failure);
+      const missingFfmpeg = !missingYtDlp && /ffmpeg|ffprobe/i.test(failure);
+      warnings.push({
+        code: missingYtDlp
+          ? "ytdlp_missing"
+          : /403/.test(failure)
+            ? "ytdlp_download_403"
+            : missingFfmpeg
+              ? "ffmpeg_missing"
+              : "frames_upload_failed",
+        error: `frames could not be extracted: ${failure.split("\n")[0]}`,
+        remediation: missingFfmpeg ? FFMPEG_INSTALL_COMMAND : rerunCommand(target, opts),
+      });
+      // When the transcript already synced this is a PARTIAL success, and saying
+      // "failed" would send the user hunting for a document that exists.
+      notify(
+        `Frames could not be extracted, but your import is NOT lost.\n` +
+          (synced
+            ? `  Created: ${synced.publicId}: transcript, summary text${classification ? ` and the ${classification.videoType} classification` : ""} are all in your library.\n`
+            : `  The transcript bundle is written: ${bundlePath}\n`) +
+          `  Missing: ${timestampsMs.length} frame${timestampsMs.length === 1 ? "" : "s"} of visual evidence.\n` +
+          `  Why: ${failure.split("\n").join("\n  ")}\n` +
+          `  To finish it once that is sorted, re-run:\n    ${rerunCommand(target, opts)}`,
+      );
+    }
+    try {
+      if (frames.length > 0 && synced?.documentId) {
+        notify(`Uploading ${frames.length} frame${frames.length === 1 ? "" : "s"}…`);
+        try {
+          frameUpload = await uploadFrames(synced.documentId, frames, opts);
+          notify(`Frames attached ✓ — ${frameUpload.added} new (${frameUpload.total} on the document).`);
+        } catch (e) {
+          warnings.push({
+            code: "frames_upload_failed",
+            error: `the frames were cut but ${(e as Error).message}`,
+            remediation: rerunCommand(target, opts),
+          });
+          notify(
+            `The frames were cut but ${(e as Error).message}\n` +
+              `  Your import is NOT lost: ${synced.publicId} is in your library with its transcript${classification ? " and classification" : ""}.\n` +
+              `  The frames are also in the local bundle, so nothing was re-downloaded for nothing.\n` +
+              `  To retry just the upload, re-run:\n    ${rerunCommand(target, opts)}`,
+          );
+        }
+      } else if (frames.length > 0 && synced) {
+        warnings.push({
+          code: "frames_upload_failed",
+          error: "frames were extracted but the server returned no document id, so they were not uploaded.",
+          remediation: rerunCommand(target, opts),
+        });
+        notify("frames were extracted but the server returned no document id, so they were not uploaded.");
+      }
+      uploadedFrames = frames;
+
+      const attachedServerFrames = frameUpload
+        ? frames.filter((f) => serverTimes.some((t) => Math.abs(t - f.timestampMs) < SAME_FRAME_WINDOW_MS)).length
+        : 0;
+      compiled = withVisualEvidence(
+        compiled,
+        classification,
+        frames.map((f) => {
+          const caption = captionForFrame(classification?.moments, f.timestampMs);
+          return {
+            timestampMs: f.timestampMs,
+            file: f.file,
+            sha256: f.sha256,
+            ...(f.width ? { width: f.width } : {}),
+            ...(f.height ? { height: f.height } : {}),
+            ...(caption ? { caption } : {}),
+          };
+        }),
+        classification ? completenessOf(classification, attachedServerFrames, serverTimes.length) : undefined,
+      );
+      ({ path: bundlePath } = writeBundle(outputDir, compiled, frames, opts.bundleName));
+    } finally {
+      if (workDir) rmSync(workDir, { recursive: true, force: true });
+    }
   };
 
   if (opts.sync) {
@@ -1012,14 +1204,14 @@ export async function cmdContextImport(target: string, opts: ImportOptions): Pro
         : `Synced ✓ — ${synced.publicId} (private${synced.folderName ? `, filed in ${synced.folderName}` : ""}).`,
     );
 
+    const serverTimes =
+      classification && classification.needsVisual ? classification.frameTimestampsMs : [];
     if (classification) {
       const wanted = classification.frameTimestampsMs.length;
       const needs = classification.needsVisual && wanted > 0;
-
       // Three outcomes, not two: the server gates on whether the video needs
       // pixels at all, THEN indexes it. A yes with nothing to point at is its
-      // own case — saying "the transcript stands on its own" there would
-      // contradict the verdict we were just given.
+      // own case.
       notify(
         `Classified: ${classification.videoType} (${classification.videoTypeConfidence.toFixed(2)}) — ${
           needs
@@ -1029,139 +1221,100 @@ export async function cmdContextImport(target: string, opts: ImportOptions): Pro
               : "no visual moments; the transcript stands on its own"
         }`,
       );
-
-      if (needs && !opts.frames) {
-        notify(
-          `Frames skipped on purpose (--no-frames): no media was downloaded and the bundle stays transcript-only.\n` +
-            `  The document is already in your library; to add the ${wanted} frame${wanted === 1 ? "" : "s"} later, run:\n` +
-            `    ${rerunCommand(target, opts)}`,
-        );
-      } else if (needs) {
-        // Phase 2: fetch only the moments the server named.
-        const { frames, workDir, failure } = await collectFrames(compiled, classification.frameTimestampsMs, opts);
-        if (failure) {
-          // A Loom import reaches yt-dlp for the first time HERE, so "could not
-          // install yt-dlp" is a failure mode this branch can now see — and it
-          // has a different fix from a blocked download or a missing ffmpeg.
-          const missingYtDlp = /could not install yt-dlp/i.test(failure);
-          const missingFfmpeg = !missingYtDlp && /ffmpeg|ffprobe/i.test(failure);
-          warnings.push({
-            code: missingYtDlp
-              ? "ytdlp_missing"
-              : /403/.test(failure)
-                ? "ytdlp_download_403"
-                : missingFfmpeg
-                  ? "ffmpeg_missing"
-                  : "frames_upload_failed",
-            error: `frames could not be extracted: ${failure.split("\n")[0]}`,
-            remediation: missingFfmpeg ? FFMPEG_INSTALL_COMMAND : rerunCommand(target, opts),
-          });
-          // Phase 1 already succeeded — this is a PARTIAL success, and saying
-          // "failed" here would send the user hunting for a document that is
-          // sitting in their library right now.
-          notify(
-            `Frames could not be extracted, but your import is NOT lost.\n` +
-              `  Created: ${synced.publicId} — transcript, summary text and the ${classification.videoType} classification are all in your library.\n` +
-              `  Missing: ${classification.frameTimestampsMs.length} frame${classification.frameTimestampsMs.length === 1 ? "" : "s"} of visual evidence.\n` +
-              `  Why: ${failure.split("\n").join("\n  ")}\n` +
-              `  To finish it once that is sorted, re-run:\n    ${rerunCommand(target, opts)}`,
-          );
-        }
-        try {
-          if (frames.length > 0 && synced.documentId) {
-            notify(`Uploading ${frames.length} frame${frames.length === 1 ? "" : "s"}…`);
-            try {
-              frameUpload = await uploadFrames(synced.documentId, frames, opts);
-              uploadedFrames = frames;
-              notify(
-                `Frames attached ✓ — ${frameUpload.added} new (${frameUpload.total} on the document).`,
-              );
-            } catch (e) {
-              warnings.push({
-                code: "frames_upload_failed",
-                error: `the frames were cut but ${(e as Error).message}`,
-                remediation: rerunCommand(target, opts),
-              });
-              // Same partial-success rule as a failed extraction: the document
-              // exists, only the pictures are missing.
-              notify(
-                `The frames were cut but ${(e as Error).message}\n` +
-                  `  Your import is NOT lost: ${synced.publicId} is in your library with its transcript and classification.\n` +
-                  `  The frames are also in the local bundle, so nothing was re-downloaded for nothing.\n` +
-                  `  To retry just the upload, re-run:\n    ${rerunCommand(target, opts)}`,
-              );
-              uploadedFrames = frames;
-            }
-          } else if (frames.length > 0) {
-            warnings.push({
-              code: "frames_upload_failed",
-              error: "frames were extracted but the server returned no document id, so they were not uploaded.",
-              remediation: rerunCommand(target, opts),
-            });
-            notify("frames were extracted but the server returned no document id, so they were not uploaded.");
-          }
-
-          // Regenerate the LOCAL bundle around the verdict + the frames.
-          compiled = withVisualEvidence(
-            compiled,
-            classification,
-            uploadedFrames.map((f) => {
-              const caption = captionForFrame(classification.moments, f.timestampMs);
-              return {
-                timestampMs: f.timestampMs,
-                file: f.file,
-                sha256: f.sha256,
-                ...(f.width ? { width: f.width } : {}),
-                ...(f.height ? { height: f.height } : {}),
-                ...(caption ? { caption } : {}),
-              };
-            }),
-            // frameUpload is set only when the server accepted them.
-            completenessOf(classification, frameUpload ? uploadedFrames.length : 0),
-          );
-          ({ path: bundlePath } = writeBundle(outputDir, compiled, uploadedFrames));
-        } finally {
-          if (workDir) rmSync(workDir, { recursive: true, force: true });
-        }
-      }
-
-      // Even with no frames, the verdict itself belongs in the bundle.
-      if (uploadedFrames.length === 0) {
-        compiled = withVisualEvidence(compiled, classification, [], completenessOf(classification));
-        ({ path: bundlePath } = writeBundle(outputDir, compiled));
-      }
     }
+
+    const wanted = selectSyncedFrames(serverTimes, userFrameTimes);
+    // Server picks given up for the user's own frames are not "missing".
+    const keptServerTimes = serverTimes.filter((t) => wanted.some((w) => Math.abs(w - t) < SAME_FRAME_WINDOW_MS));
+    if (keptServerTimes.length < serverTimes.length) {
+      notify(
+        `Keeping your ${userFrameTimes.length} --frame-at frame${userFrameTimes.length === 1 ? "" : "s"} and ${keptServerTimes.length} of the server's ${serverTimes.length} (a document holds ${SYNCED_FRAME_LIMIT}).`,
+      );
+    }
+    if (serverTimes.length > 0 && !opts.frames) {
+      notify(
+        `Frames skipped on purpose (--no-frames): no media was downloaded and the bundle stays transcript-only.\n` +
+          `  The document is already in your library; to add the ${serverTimes.length} frame${serverTimes.length === 1 ? "" : "s"} later, run:\n` +
+          `    ${rerunCommand(target, opts)}`,
+      );
+    } else if (wanted.length > 0) {
+      if (userFrameTimes.length > 0) {
+        notify(
+          `Cutting ${wanted.length} frame${wanted.length === 1 ? "" : "s"} (${userFrameTimes.length} you asked for with --frame-at${keptServerTimes.length ? `, ${keptServerTimes.length} the server picked` : ""})…`,
+        );
+      }
+      await attachFrames(wanted, classification, keptServerTimes);
+    }
+
+    // Even with no frames, the verdict itself belongs in the bundle.
+    if (uploadedFrames.length === 0 && classification) {
+      compiled = withVisualEvidence(compiled, classification, [], completenessOf(classification));
+      ({ path: bundlePath } = writeBundle(outputDir, compiled, [], opts.bundleName));
+    }
+  } else if (userFrameTimes.length > 0) {
+    // No server here: the user picked the moments, so cut exactly those.
+    notify(`Cutting ${userFrameTimes.length} frame${userFrameTimes.length === 1 ? "" : "s"} you asked for with --frame-at…`);
+    await attachFrames(userFrameTimes, null, []);
   }
 
-  if (opts.json) {
-    process.stdout.write(
-      `${JSON.stringify(
-        {
-          ok: true,
-          bundlePath,
-          // The file an agent should actually open. Naming the directory alone
-          // makes every caller guess at the entry point.
-          contextPath: join(bundlePath, AREC_CANONICAL_FILENAME),
-          title: compiled.manifest.title,
-          profile: compiled.manifest.profile,
-          recommendedProfile: report?.recommendedProfile ?? null,
-          overallScore: report?.overallScore ?? null,
-          gapCount: report?.gaps.length ?? 0,
-          ...(synced
-            ? { synced: true, publicId: synced.publicId, refreshed: synced.refreshed }
-            : opts.sync
-              ? { synced: false }
-              : {}),
-          ...(synced?.folderName ? { folderName: synced.folderName } : {}),
-          classification: synced?.classification ?? null,
-          frames: uploadedFrames.length,
-          ...(frameUpload ? { framesAdded: frameUpload.added, framesTotal: frameUpload.total } : {}),
-          warnings,
-        },
-        null,
-        2,
-      )}\n`,
+  return { compiled, bundlePath, rewritten, synced, uploadedFrames, frameUpload, warnings };
+}
+
+/** The --json object for one video. Shape is API surface: only add fields. */
+export function singleImportJson(result: SingleImport, opts: Pick<ImportOptions, "sync">): Record<string, unknown> {
+  const { compiled, bundlePath, synced, uploadedFrames, frameUpload, warnings } = result;
+  const report = compiled.manifest.sufficiency;
+  return {
+    ok: true,
+    bundlePath,
+    // The file an agent should actually open. Naming the directory alone
+    // makes every caller guess at the entry point.
+    contextPath: join(bundlePath, AREC_CANONICAL_FILENAME),
+    title: compiled.manifest.title,
+    profile: compiled.manifest.profile,
+    recommendedProfile: report?.recommendedProfile ?? null,
+    overallScore: report?.overallScore ?? null,
+    gapCount: report?.gaps.length ?? 0,
+    ...(synced
+      ? { synced: true, publicId: synced.publicId, refreshed: synced.refreshed }
+      : opts.sync
+        ? { synced: false }
+        : {}),
+    ...(synced?.folderName ? { folderName: synced.folderName } : {}),
+    classification: synced?.classification ?? null,
+    frames: uploadedFrames.length,
+    ...(frameUpload ? { framesAdded: frameUpload.added, framesTotal: frameUpload.total } : {}),
+    warnings,
+  };
+}
+
+export async function cmdContextImport(target: string, opts: ImportOptions): Promise<void> {
+  const playlistId = parseYoutubePlaylistId(target);
+  if (opts.playlist && !playlistId) {
+    throw new ImportError(
+      "invalid_option",
+      `--playlist needs a YouTube link that names a playlist (one with list=…), and "${target}" does not.`,
+      `Drop --playlist to import this one video, or pass the playlist link: clipy context import "https://www.youtube.com/playlist?list=<id>"`,
     );
+  }
+  if (playlistId && (opts.playlist || isPlaylistOnlyUrl(target))) {
+    // Imported lazily so a single-video import never loads the playlist code.
+    const { cmdPlaylistImport } = await import("./playlist.js");
+    await cmdPlaylistImport(playlistId, opts);
+    return;
+  }
+  if (playlistId) {
+    notify(
+      `This link is part of a playlist; importing just this video. To import the whole playlist, add --playlist.`,
+    );
+  }
+
+  const result = await importSingle(target, opts);
+  const { compiled, bundlePath, rewritten, synced, uploadedFrames, frameUpload, warnings } = result;
+  const report = compiled.manifest.sufficiency;
+
+  if (opts.json) {
+    process.stdout.write(`${JSON.stringify(singleImportJson(result, opts), null, 2)}\n`);
     return;
   }
 
@@ -1179,7 +1332,7 @@ export async function cmdContextImport(target: string, opts: ImportOptions): Pro
     );
   }
   process.stdout.write(
-    `  → local bundle: ${join(bundlePath, AREC_CANONICAL_FILENAME)}  (run: clipy context read ${bundlePath})\n`,
+    `  → local bundle: ${join(bundlePath, AREC_CANONICAL_FILENAME)}  (run: clipy context read ${shellArg(bundlePath)})\n`,
   );
   if (warnings.length > 0) {
     process.stdout.write(

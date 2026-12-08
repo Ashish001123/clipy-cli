@@ -235,8 +235,12 @@ Clipy memory.
 clipy context import https://youtube.com/watch?v=… --sync --json
 clipy context import https://www.loom.com/share/<32-hex-id> --sync --json
 clipy context import ./demo.mov --transcript ./demo.vtt --sync
-clipy context read ./clipy-context/<bundle>
+clipy context import "https://www.youtube.com/playlist?list=…" --sync   # a whole playlist
+clipy context read "./<video title>"
 ```
+
+Each bundle folder is named after the video. Re-running an import finds the bundle it wrote
+before (by the source in its manifest), so it never makes a second copy.
 
 Captions first, so it is fast — YouTube captions and Loom transcripts are fetched on your
 machine and no media is downloaded unless it is needed. Loom needs no `yt-dlp` for this, so
@@ -271,6 +275,29 @@ extracted locally (needs `ffmpeg` — `brew install ffmpeg`) and uploaded as ima
 private library; the video itself never is. Without `--sync` the bundle stays
 honestly transcript-only. `--no-frames` takes the verdict but never downloads media. Also:
 `--title`, `--tag` (repeatable), `--folder`, `--language`, `--output <dir>`.
+
+`--frame-at 1:30,4:05` cuts frames at the times you choose, on top of any the server
+picks, with or without `--sync` (it needs `ffmpeg`, and downloads the video only to cut
+those frames). A synced document holds up to 12 frames: your times are always kept and
+the server's picks fill the rest.
+
+### Playlists
+
+Pass a YouTube playlist link (or a watch link with `&list=` plus `--playlist`) and every
+video is imported in playlist order:
+
+```
+<playlist title>/
+  index.md          the videos in order: title, upload date, length, status, links
+  index.json        the same for scripts and agents
+  01 - <video title>/recording.arec
+  02 - <video title>/recording.arec
+```
+
+One video without captions does not stop the rest; its reason is listed in `index.md`.
+Re-running the same command resumes and skips finished videos (`--force` re-imports them),
+and `--limit <n>` imports only the first n. With `--sync`, the videos are filed in a library
+folder named after the playlist unless you pass `--folder`.
 
 Synced documents are readable through the context-document API and the `list_context_documents`
 / `get_context_document` / `read_context_document` MCP tools. An imported transcript is

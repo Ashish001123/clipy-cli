@@ -250,6 +250,8 @@ export interface YoutubeMeta {
   description?: string;
   durationMs: number;
   language?: string;
+  /** YYYY-MM-DD when YouTube reports it. */
+  uploadDate?: string;
   /** Track names only — nothing here is trusted as a path or command. */
   subtitleLangs: string[];
   autoCaptionLangs: string[];
@@ -262,6 +264,11 @@ function str(v: unknown): string | undefined {
 function langKeys(v: unknown): string[] {
   if (!v || typeof v !== "object") return [];
   return Object.keys(v as Record<string, unknown>).filter((k) => /^[A-Za-z0-9_.-]+$/.test(k));
+}
+
+/** yt-dlp's YYYYMMDD as YYYY-MM-DD; anything else is dropped. */
+function uploadDateOf(v: unknown): string | undefined {
+  return typeof v === "string" && /^\d{8}$/.test(v) ? `${v.slice(0, 4)}-${v.slice(4, 6)}-${v.slice(6, 8)}` : undefined;
 }
 
 /** yt-dlp -J on a single video. Only whitelisted fields survive. */
@@ -286,6 +293,7 @@ export async function fetchVideoMeta(bin: string, url: string): Promise<YoutubeM
     ...(str(info.description) ? { description: str(info.description) } : {}),
     durationMs: Number.isFinite(duration) && duration > 0 ? Math.round(duration * 1000) : 0,
     language: str(info.language),
+    ...(uploadDateOf(info.upload_date) ? { uploadDate: uploadDateOf(info.upload_date) } : {}),
     subtitleLangs: langKeys(info.subtitles),
     autoCaptionLangs: langKeys(info.automatic_captions),
   };
@@ -571,4 +579,80 @@ export async function fetchCaptions(
   }
   if (lastFailure) opts.onFailure?.(lastFailure);
   return null;
+}
+
+export interface PlaylistEntry {
+  /** 1-based position in the playlist, as YouTube orders it. */
+  position: number;
+  id: string;
+  title: string;
+  durationMs: number;
+}
+
+export interface PlaylistInfo {
+  id: string;
+  title: string;
+  channel?: string;
+  entries: PlaylistEntry[];
+  /** Entries yt-dlp listed but that cannot be imported (deleted, private, no id). */
+  unavailable: number;
+}
+
+const VIDEO_ID = /^[A-Za-z0-9_-]{11}$/;
+
+/**
+ * Lists a playlist without touching any video in it: one flat yt-dlp call, so
+ * a 200-video playlist costs one request, not 200. The order is YouTube's.
+ * Only whitelisted fields survive, and every id is re-validated, because each
+ * one becomes a URL we build and a folder we create.
+ */
+export async function fetchPlaylist(bin: string, playlistUrl: string): Promise<PlaylistInfo> {
+  const res = await run(
+    bin,
+    ["--ignore-config", "--yes-playlist", "--flat-playlist", ...cookieArgs(), "-J", playlistUrl],
+    180_000,
+  );
+  if (res.code !== 0) {
+    const lastLine = res.stderr.trim().split("\n").pop() ?? `exit ${res.code}`;
+    if (isSignInWall(res.stderr)) throw signInWallError(lastLine);
+    throw new ImportError(
+      "invalid_url",
+      `yt-dlp could not read that playlist: ${lastLine}`,
+      "Open the playlist in a browser to check it is public (or unlisted) and still exists, then re-run.",
+    );
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(res.stdout);
+  } catch {
+    throw new Error("yt-dlp returned output this version of Clipy could not parse");
+  }
+  const info = (parsed ?? {}) as Record<string, unknown>;
+  const rawEntries = Array.isArray(info.entries) ? info.entries : [];
+  const entries: PlaylistEntry[] = [];
+  let unavailable = 0;
+  rawEntries.forEach((raw, index) => {
+    const e = (raw ?? {}) as Record<string, unknown>;
+    const id = str(e.id);
+    const title = str(e.title);
+    // YouTube keeps deleted and private videos in the list as placeholders.
+    if (!id || !VIDEO_ID.test(id) || title === "[Deleted video]" || title === "[Private video]") {
+      unavailable += 1;
+      return;
+    }
+    const duration = Number(e.duration);
+    entries.push({
+      position: index + 1,
+      id,
+      title: title ?? "Untitled video",
+      durationMs: Number.isFinite(duration) && duration > 0 ? Math.round(duration * 1000) : 0,
+    });
+  });
+  return {
+    id: str(info.id) ?? "",
+    title: str(info.title) ?? "YouTube playlist",
+    ...(str(info.channel) ?? str(info.uploader) ? { channel: str(info.channel) ?? str(info.uploader) } : {}),
+    entries,
+    unavailable,
+  };
 }

@@ -76,3 +76,37 @@ export function parseYoutubeId(raw: string): string | null {
 export function canonicalYoutubeUrl(videoId: string): string {
   return `https://www.youtube.com/watch?v=${videoId}`;
 }
+
+/** Playlist ids are base64url (PL…, UU…, OL…, RD… mixes and so on). */
+const PLAYLIST_ID = /^[A-Za-z0-9_-]{2,64}$/;
+
+/**
+ * The playlist id in a YouTube URL (`/playlist?list=…`, or a watch link that
+ * also carries `&list=…`), or null. Like the video id, the raw URL never
+ * reaches yt-dlp: the caller rebuilds the canonical playlist URL from this.
+ */
+export function parseYoutubePlaylistId(raw: string): string | null {
+  let url: URL;
+  try {
+    url = new URL(deEscape(raw));
+  } catch {
+    return null;
+  }
+  if (!isYoutubeHost(url.hostname)) return null;
+  const list = url.searchParams.get("list");
+  return list && PLAYLIST_ID.test(list) ? list : null;
+}
+
+/** True for a link that names ONLY a playlist (no single video to fall back on). */
+export function isPlaylistOnlyUrl(raw: string): boolean {
+  try {
+    const url = new URL(deEscape(raw));
+    return isYoutubeHost(url.hostname) && url.pathname.replace(/\/+$/, "") === "/playlist";
+  } catch {
+    return false;
+  }
+}
+
+export function canonicalPlaylistUrl(playlistId: string): string {
+  return `https://www.youtube.com/playlist?list=${playlistId}`;
+}

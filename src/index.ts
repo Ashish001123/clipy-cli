@@ -83,6 +83,7 @@ import {
 import { browserLogin, LOGIN_SCOPES, shouldUseManualLogin, type BrowserLoginResult } from "./browserLogin.js";
 import { openUrl } from "./openUrl.js";
 import { cmdContextImport } from "./context/importCmd.js";
+import { parseFrameAt } from "./context/frameAt.js";
 import { cmdContextRead } from "./context/readCmd.js";
 import { ImportError, errorEnvelope } from "./context/errors.js";
 import {
@@ -723,7 +724,12 @@ ${c.bold("RECORDINGS")}
                                     <.vtt|.srt|.json>. An X post's video is
                                     read with no account or login, then
                                     transcribed and framed on this machine,
-                                    like a file with --local.
+                                    like a file with --local. The bundle
+                                    folder is named after the video. A YouTube
+                                    playlist link imports every video, in
+                                    order, into "<playlist>/NN - <title>/"
+                                    with an index.md and index.json; running it
+                                    again resumes where it stopped.
     --language <code> Caption language preference (default en)
     --title <t>       Override the bundle title
     --tag <t>         Tag for --sync (repeatable)  ·  --folder <name>
@@ -732,6 +738,12 @@ ${c.bold("RECORDINGS")}
                       enough, names the timestamps worth a picture; those frames
                       are then extracted locally and added to the bundle
     --no-frames       With --sync: take the verdict but never download media
+    --frame-at <t,…>  Also cut a frame at these times (90, 1:30, 1:02:03;
+                      comma-separated or repeated), with or without --sync
+                      (a synced document holds at most 12 frames)
+    --playlist        Import the whole playlist for a watch link with &list=
+    --limit <n>       Playlist: import only the first n videos
+    --force           Playlist: re-import videos an earlier run finished
     --json            Print {bundlePath, profile, classification, frames, …}
   context read <bundle-path>        Print a local bundle's recording.arec
                     --wait waits (up to --timeout, default 300 s) while a
@@ -9189,7 +9201,7 @@ async function cmdAgents(
 // contract changes.
 // ---------------------------------------------------------------------------
 
-const GUIDE_SCHEMA_VERSION = 24;
+const GUIDE_SCHEMA_VERSION = 25;
 
 /** The stable machine-readable failure taxonomy carried in `--json` error
  *  envelopes. Codes are the contract; messages are not. Published through the
@@ -9219,6 +9231,7 @@ const GUIDE_ERROR_CODES: ReadonlyArray<{
   { code: "server_unreachable", meaning: "the Clipy API could not be reached", retryable: true, remediation: "check `clipy doctor --json`'s api check; a local (non --sync) bundle is still complete and readable with `clipy context read`" },
   { code: "transcript_unreadable", meaning: "the --transcript file could not be parsed", retryable: false, remediation: "confirm it is a real .vtt/.srt/Clipy transcript JSON and not empty or an HTML error page; ask the user for the right file rather than guessing another path" },
   { code: "source_unreadable", meaning: "the local video file could not be opened or probed", retryable: false, remediation: "verify the path exists and is readable (unmounted volume, still downloading, wrong container) — not retryable until the file is" },
+  { code: "invalid_option", meaning: "a flag value the import cannot use (--frame-at past the end of the video, not a time, or more than 12 times with --sync, --playlist on a link with no list=, --title on a playlist)", retryable: false, remediation: "fix the flag as the remediation says and run again; nothing was written" },
   { code: "content_conflict", meaning: "a different video already occupies that document", retryable: false, remediation: "do NOT overwrite — show the user both and let them choose; re-running unchanged conflicts again" },
   { code: "usage_error", meaning: "the command's arguments are wrong or missing (exit 2)", retryable: false, remediation: "fix the arguments; this manifest lists every command's usage and flags" },
   { code: "not_found", meaning: "HTTP 404: no recording or folder with that id or name in this account", retryable: false, remediation: "look the id up with `clipy list --json` (or the folder with `clipy folders --json`); ids from another account never resolve" },
@@ -9308,9 +9321,9 @@ function cmdGuide(json: boolean): void {
       cmdDoc("context", "clipy context <id>", "Full agent-context bundle as markdown"),
       cmdDoc(
         "context import",
-        "clipy context import <youtube-url|loom-url|x-post-url|local-file> [--transcript <f>] [--output <dir>] [--language <code>] [--title <t>] [--tag <t>]… [--folder <name>] [--sync] [--json]",
-        "Compile ANY video into a local Clipy context bundle — a directory holding recording.arec (the canonical agent-facing Markdown document), a byte-identical recording.md compatibility copy, manifest.json (provenance, versions, sufficiency report) and transcript.json. YouTube URLs resolve on YOUR machine via a Clipy-managed yt-dlp (auto-installed into ~/.clipy/bin on first use, with a disclosure); creator captions are preferred over auto-captions and NO media is downloaded. Loom share links (loom.com/share/<32-hex-id>) use Loom's own published transcript over plain HTTPS — no yt-dlp is needed and none is installed, so `clipy doctor`'s yt-dlp check does not gate a Loom import; roughly one Loom in six has no transcript recorded and fails with `no_captions` rather than emitting an empty bundle, and Loom's transcript is machine-generated so it is recorded as auto_captions. X posts (x.com or twitter.com /<user>/status/<id>, t.co short links, and /video/<n> for one of several videos) are read from X's public embed service with no account or login, their video is downloaded to a temp folder and run through the same on-device pipeline as `context import <file> --local` (transcribed here unless --transcript is given, moments picked, a frame of each saved), and the result is the local folder shape {arec, dir, video, frames, source:{kind:'x', url, postId, author, video}}; --sync, --language, --tag, --folder and --no-frames are refused for X (code invalid_args, exit 2); for X, --out/--output names the take folder itself (empty, or --force); codes no_video (photos or text only), source_private (protected, deleted, age-restricted) and x_unreachable. Local files need --transcript <.vtt|.srt|Clipy transcript JSON> and are probed with ffprobe. A deterministic classifier scores how well the transcript stands alone and lists the timestamps where it is blind — v1 emits the transcript profile only, so those gaps are the honest statement of what the bundle cannot show. Reruns over the same source are idempotent. --sync additionally uploads the DERIVED bundle (never source media) to your private library.",
-        ["--transcript", "--output", "--language", "--title", "--tag", "--folder", "--sync", "--no-frames", "--json"],
+        "clipy context import <youtube-url|youtube-playlist-url|loom-url|x-post-url|local-file> [--transcript <f>] [--output <dir>] [--language <code>] [--title <t>] [--tag <t>]… [--folder <name>] [--sync] [--no-frames] [--frame-at <t,…>] [--playlist] [--limit <n>] [--force] [--json]",
+        "Compile ANY video into a local Clipy context bundle — a directory holding recording.arec (the canonical agent-facing Markdown document), a byte-identical recording.md compatibility copy, manifest.json (provenance, versions, sufficiency report) and transcript.json. YouTube URLs resolve on YOUR machine via a Clipy-managed yt-dlp (auto-installed into ~/.clipy/bin on first use, with a disclosure); creator captions are preferred over auto-captions and NO media is downloaded. Loom share links (loom.com/share/<32-hex-id>) use Loom's own published transcript over plain HTTPS — no yt-dlp is needed and none is installed, so `clipy doctor`'s yt-dlp check does not gate a Loom import; roughly one Loom in six has no transcript recorded and fails with `no_captions` rather than emitting an empty bundle, and Loom's transcript is machine-generated so it is recorded as auto_captions. X posts (x.com or twitter.com /<user>/status/<id>, t.co short links, and /video/<n> for one of several videos) are read from X's public embed service with no account or login, their video is downloaded to a temp folder and run through the same on-device pipeline as `context import <file> --local` (transcribed here unless --transcript is given, moments picked, a frame of each saved), and the result is the local folder shape {arec, dir, video, frames, source:{kind:'x', url, postId, author, video}}; --sync, --language, --tag, --folder and --no-frames are refused for X (code invalid_args, exit 2); for X, --out/--output names the take folder itself (empty, or --force); codes no_video (photos or text only), source_private (protected, deleted, age-restricted) and x_unreachable. Local files need --transcript <.vtt|.srt|Clipy transcript JSON> and are probed with ffprobe. A deterministic classifier scores how well the transcript stands alone and lists the timestamps where it is blind — v1 emits the transcript profile only, so those gaps are the honest statement of what the bundle cannot show. Reruns over the same source are idempotent. --sync additionally uploads the DERIVED bundle (never source media) to your private library. The bundle folder is named after the video's title (sanitized; a rerun finds an existing bundle for the same source by its manifest, including older clipy-context-<hash> folders); always read the path from bundlePath/contextPath rather than guessing it. --frame-at <times> cuts frames at the times you name (seconds or clock times, comma-separated or repeated), locally without --sync and merged with the server's picks with --sync (a synced document holds at most 12 frames: your times are kept first, the server's picks fill the rest, and more than 12 times with --sync fails with invalid_option); a time past the end fails with invalid_option before anything is written. A YouTube playlist URL (/playlist?list=…, or a watch link with &list= plus --playlist) imports every video in order into <output>/<playlist title>/NN - <video title>/ and writes index.md and index.json listing the videos with title, upload date, length, status and links; one video failing (no_captions, private) does not stop the rest, a failure that would hit every later video (sign-in wall, rate limit that does not clear, sync auth or quota) stops the run early, and re-running the same command skips finished videos (--force re-imports them). --limit <n> imports only the first n. With --sync, playlist videos are filed in a library folder named after the playlist unless --folder is given. Playlist --json: {ok, playlist, playlistDir, indexPath, indexJsonPath, total, imported, skipped, failed, notAttempted, unavailable, stoppedEarly?, rerunCommand?, entries[{position, id, title, url, status, bundlePath, contextPath, synced, publicId, error}]}; exit 0 when at least one video was imported or already done. --transcript, --title and --frame-at name one video and are refused on a playlist.",
+        ["--transcript", "--output", "--language", "--title", "--tag", "--folder", "--sync", "--no-frames", "--frame-at", "--playlist", "--limit", "--force", "--json"],
       ),
       cmdDoc("context read", "clipy context read <bundle-path|recording.arec> [--wait [--timeout <sec>]]", "Print a local bundle's recording.arec to stdout: plain, unpaged, uncoloured, for an agent to read directly. --wait is for a take still being processed (for example a path the Mac app's talk key just pasted): while the document's Status line says Preparing or another unfinished stage, it re-reads the same file every half second until the status is Complete, Partial or Failed or --timeout seconds pass (default 300), then prints it; on timeout it prints the document as it stands with a note on stderr. A document with no Status line is printed at once. It opens with a self-describing header (source, duration, classification, sufficiency) before the [MM:SS] transcript sections, so the first screen tells you what the document is and where it is blind. For a SYNCED document read it over MCP instead: get_context_document for metadata+classification without the transcript, then read_context_document with startMs/endMs for just the span you need."),
       cmdDoc("upload", "clipy upload <file> [--title t] [--description d] [--type kind] [--expected text] [--access public|restricted|private] [--note '12: text']… [--wait] [--json]", "Upload an existing WebM/MP4/MOV file to the library through the same pipeline as recordings (needs 'ingest'; counts toward the recording allowance). JSON: {ok:true, id, shareUrl, contextUrl, sizeBytes, container, warnings}. With --wait, a failed wait is a `wait_incomplete` warning on a successful result: the recording exists, so never upload again. --expected states what should have happened; agents read it as the recording's Expected result", ["--title", "--description", "--type", "--expected", "--access", "--note", "--wait", "--json"]),
@@ -9582,6 +9595,9 @@ async function main(): Promise<void> {
       // Opt out of Phase 2: sync and take the server's verdict, but never
       // download media or write frames.
       "no-frames": { type: "boolean", default: false },
+      // context import: frames at times the user picks, and whole playlists.
+      "frame-at": { type: "string", multiple: true },
+      playlist: { type: "boolean", default: false },
       source: { type: "string" },
       window: { type: "string" },
       display: { type: "string" },
@@ -9862,6 +9878,9 @@ async function main(): Promise<void> {
             values.tag !== undefined ? "--tag" : null,
             values.folder !== undefined ? "--folder" : null,
             values["no-frames"] ? "--no-frames" : null,
+            values["frame-at"] !== undefined ? "--frame-at" : null,
+            values.playlist ? "--playlist" : null,
+            values.limit !== undefined ? "--limit" : null,
           ].filter((flag): flag is string => flag !== null);
           if (ignored.length > 0) {
             refuse(
@@ -9886,6 +9905,9 @@ async function main(): Promise<void> {
             values.tag !== undefined ? "--tag" : null,
             values.folder !== undefined ? "--folder" : null,
             values["no-frames"] ? "--no-frames" : null,
+            values["frame-at"] !== undefined ? "--frame-at" : null,
+            values.playlist ? "--playlist" : null,
+            values.limit !== undefined ? "--limit" : null,
           ].filter((flag): flag is string => flag !== null);
           if (ignored.length > 0) {
             die(
@@ -9905,6 +9927,25 @@ async function main(): Promise<void> {
         // A YouTube or Loom URL with --local: the import already builds its
         // bundle on this machine and never calls Clipy without --sync.
         try {
+          const frameAtMs = parseFrameAt(values["frame-at"] as string[] | undefined);
+          if (frameAtMs.length > 0 && values["no-frames"]) {
+            throw new ImportError(
+              "invalid_option",
+              "--frame-at asks for frames and --no-frames refuses them; pick one.",
+              "Drop --no-frames to cut the frames you asked for, or drop --frame-at.",
+            );
+          }
+          let limit: number | undefined;
+          if (values.limit !== undefined) {
+            limit = Number(values.limit);
+            if (!Number.isInteger(limit) || limit < 1) {
+              throw new ImportError(
+                "invalid_option",
+                `--limit "${String(values.limit)}" is not a positive whole number.`,
+                "Pass how many playlist videos to import, e.g. --limit 10",
+              );
+            }
+          }
           await cmdContextImport(rest[1], {
             apiUrl: ctx.apiUrl,
             apiKey: ctx.apiKey,
@@ -9918,6 +9959,10 @@ async function main(): Promise<void> {
             folder: values.folder as string | undefined,
             sync: Boolean(values.sync),
             frames: !values["no-frames"],
+            frameAtMs,
+            playlist: Boolean(values.playlist),
+            ...(limit !== undefined ? { limit } : {}),
+            force: Boolean(values.force),
             json,
           });
         } catch (e) {

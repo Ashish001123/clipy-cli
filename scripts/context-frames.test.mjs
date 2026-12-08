@@ -174,6 +174,12 @@ assert.ok(!existsSync(join(skipOut.bundlePath, "frames")), "--no-frames wrote a 
 const skipManifest = JSON.parse(readFileSync(join(skipOut.bundlePath, "manifest.json"), "utf8"));
 assert.equal(skipManifest.serverClassification.videoType, "tutorial");
 assert.equal(skipManifest.frames, undefined);
+// The "add the frames later" command must not carry the opt-out forward.
+const skipRetry = skipManifest.completeness?.rerunCommand ?? "";
+assert.ok(skipRetry.includes("--sync"), `skipped-frames remediation lost --sync: ${skipRetry}`);
+assert.ok(!skipRetry.includes("--no-frames"), `skipped-frames remediation repeats --no-frames: ${skipRetry}`);
+const laterHint = skipped.stderr.split("later, run:")[1]?.trim().split("\n")[0] ?? "";
+assert.ok(laterHint.includes("--sync") && !laterHint.includes("--no-frames"), `add-frames-later hint: ${laterHint}`);
 
 // A complete bundle must not cry incomplete.
 assert.ok(!md.includes("## Incomplete"), "a bundle with all its frames must not claim to be incomplete");
