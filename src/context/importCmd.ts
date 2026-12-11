@@ -59,7 +59,8 @@ function webOriginFromApiUrl(apiUrl: string): string {
 import { ImportError, type ImportWarning } from "./errors.js";
 import { shellArg } from "./shellArg.js";
 import { looksLikeStaleBinary } from "./retry.js";
-import { probeVideo } from "./probe.js";
+import { FfmpegMissingError } from "./ffmpeg.js";
+import { probeVideo, type ProbeResult } from "./probe.js";
 import { extractFrames, type ExtractedFrame } from "./frames.js";
 import { borrowLocalVideo, borrowLoomVideo, borrowYoutubeVideo, type BorrowedVideo } from "./videoFetch.js";
 
@@ -527,31 +528,41 @@ async function compileLocal(path: string, opts: ImportOptions): Promise<Compiled
     );
   }
   notify(`Probing ${basename(path)} with ffprobe…`);
-  let probe;
+  let probe: ProbeResult | null = null;
   try {
-    probe = await probeVideo(path);
+    probe = await probeVideo(path, { requireVideo: opts.frames, notify });
   } catch (e) {
-    const message = (e as Error).message;
-    if (/ffprobe was not found/i.test(message)) {
-      throw new ImportError("ffmpeg_missing", message, FFMPEG_INSTALL_COMMAND);
+    if (e instanceof FfmpegMissingError && !opts.frames) {
+      // --no-frames explicitly keeps the bundle transcript-only, so missing
+      // ffprobe should not block the import.
+      probe = null;
+    } else {
+      const message = (e as Error).message;
+      if (e instanceof FfmpegMissingError || /ffprobe was not found/i.test(message)) {
+        throw new ImportError("ffmpeg_missing", message, FFMPEG_INSTALL_COMMAND);
+      }
+      if (/no video stream/i.test(message)) {
+        throw new ImportError(
+          "no_video_stream",
+          message,
+          `Supply a file with a video track, or import the audio transcript-only with --no-frames.`,
+        );
+      }
+      throw new ImportError("source_unreadable", message, `Check the file plays, then re-run.`);
     }
-    if (/no video stream/i.test(message)) {
-      throw new ImportError(
-        "no_video_stream",
-        message,
-        `Supply a file with a video track, or import the audio transcript-only with --no-frames.`,
-      );
-    }
-    throw new ImportError("source_unreadable", message, `Check the file plays, then re-run.`);
   }
   const contentHash = sha256File(path);
   const segments = loadUserTranscript(opts.transcriptPath);
-  notify(`Got ${segments.length} transcript segments (${fmtClock(probe.durationMs)} of video).`);
+  const durationMs = probe
+    ? probe.durationMs
+    : segments.reduce((max, seg) => Math.max(max, seg.endMs), 0);
+  const mediaLabel = probe ? (probe.hasVideo ? "video" : "audio") : "media";
+  notify(`Got ${segments.length} transcript segments (${fmtClock(durationMs)} of ${mediaLabel}).`);
 
   const transcript = buildNormalizedTranscript(segments, {
     ...(opts.language ? { language: opts.language } : {}),
     source: "user_file",
-    durationMs: probe.durationMs || undefined,
+    durationMs: durationMs || undefined,
   });
 
   return finish({
@@ -559,7 +570,7 @@ async function compileLocal(path: string, opts: ImportOptions): Promise<Compiled
     // basename only — the bundle and the upload must never carry the user's
     // directory layout, and `path` here is already absolute.
     source: { kind: "local", contentHash, fileName: basename(path) },
-    durationMs: probe.durationMs,
+    durationMs,
     transcript,
     fingerprint: `local:${contentHash}`,
     media: { kind: "local", path },

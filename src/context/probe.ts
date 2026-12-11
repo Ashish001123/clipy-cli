@@ -1,41 +1,25 @@
 /** ffprobe wrapper for local-file imports. */
 
-import { spawn } from "node:child_process";
+import { resolveFf, runFf } from "./ffmpeg.js";
 
 export interface ProbeResult {
   durationMs: number;
   width?: number;
   height?: number;
+  hasVideo: boolean;
 }
 
-const INSTALL_HINT =
-  "ffprobe was not found. Install ffmpeg (macOS: brew install ffmpeg · Debian/Ubuntu: sudo apt install ffmpeg · Windows: winget install Gyan.FFmpeg) and try again.";
-
-function run(args: string[], timeoutMs: number): Promise<{ code: number | null; stdout: string; stderr: string }> {
-  return new Promise((resolveRun, reject) => {
-    const child = spawn("ffprobe", args, { stdio: ["ignore", "pipe", "pipe"] });
-    let stdout = "";
-    let stderr = "";
-    const timer = setTimeout(() => child.kill("SIGKILL"), timeoutMs);
-    child.stdout.on("data", (d: Buffer) => {
-      stdout += d.toString("utf8");
-    });
-    child.stderr.on("data", (d: Buffer) => {
-      if (stderr.length < 8192) stderr += d.toString("utf8");
-    });
-    child.on("error", (e: NodeJS.ErrnoException) => {
-      clearTimeout(timer);
-      reject(e.code === "ENOENT" ? new Error(INSTALL_HINT) : e);
-    });
-    child.on("close", (code) => {
-      clearTimeout(timer);
-      resolveRun({ code, stdout, stderr });
-    });
-  });
+export interface ProbeOptions {
+  requireVideo?: boolean;
+  notify?: (msg: string) => void;
 }
 
-export async function probeVideo(path: string): Promise<ProbeResult> {
-  const res = await run(
+export async function probeVideo(path: string, opts: ProbeOptions = {}): Promise<ProbeResult> {
+  const notify = opts.notify ?? (() => {});
+  const requireVideo = opts.requireVideo ?? true;
+  const bin = await resolveFf("ffprobe", notify);
+  const res = await runFf(
+    bin,
     ["-v", "error", "-print_format", "json", "-show_format", "-show_streams", path],
     60_000,
   );
@@ -52,18 +36,24 @@ export async function probeVideo(path: string): Promise<ProbeResult> {
 
   const streams = Array.isArray(parsed.streams) ? (parsed.streams as Record<string, unknown>[]) : [];
   const video = streams.find((s) => s.codec_type === "video");
-  if (!video) {
+  if (!video && requireVideo) {
     throw new Error(`${path} has no video stream — Clipy context imports need a video file.`);
+  }
+  const audio = streams.find((s) => s.codec_type === "audio");
+  if (!video && !audio) {
+    throw new Error(`${path} has no audio or video stream — Clipy context imports need a media file.`);
   }
 
   const format = (parsed.format ?? {}) as Record<string, unknown>;
-  const seconds = Number(format.duration ?? video.duration);
-  const width = Number(video.width);
-  const height = Number(video.height);
+  const primary = video ?? audio!;
+  const seconds = Number(format.duration ?? primary.duration);
+  const width = video ? Number(video.width) : NaN;
+  const height = video ? Number(video.height) : NaN;
 
   return {
     durationMs: Number.isFinite(seconds) && seconds > 0 ? Math.round(seconds * 1000) : 0,
     ...(Number.isFinite(width) && width > 0 ? { width } : {}),
     ...(Number.isFinite(height) && height > 0 ? { height } : {}),
+    hasVideo: Boolean(video),
   };
 }
